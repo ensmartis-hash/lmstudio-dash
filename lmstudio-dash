@@ -1,0 +1,2457 @@
+#!/usr/bin/env python3
+"""Live terminal dashboard for LM Studio / omlx MTP and prefill logs.
+
+Reads ~/.lmstudio/server-logs and surfaces, per chat completion:
+
+- MTP success (accept) rate, the "accept=N/M (P%)" figure, plus per-depth rates
+- decode tok/s, the log's tok/s (output tokens / time after TTFT)
+- wall tok/s, output tokens / full request time, so prefill cost is visible
+- prefill: prompt size, prefix-cache hit, new (suffix) tokens, restore time,
+  SSD prefetch, and how much of the request TTFT consumed
+- sweet spot: context-size buckets for decode, accept, tok/cycle, and
+  new-tokens/TTFT, plus the dials that move those numbers — parallel
+  sessions, the context cap, and prefill throttle / KV pressure
+
+The MTP summary line looks like:
+
+    MTP[42] finish=stop tokens=548 cycles=45 tok/cycle=12.18
+    accept=7/9 (77.8%) depth[d1=4/5,d2=2/3,d3=1/1] ...
+    timing[backbone=3602.0ms mtp=32.6ms sample=1.0ms cache=10.6ms]
+
+Usage:
+    lmstudio-dash            # full-screen dashboard, follows the newest log
+    lmstudio-dash --once     # print one snapshot and exit
+    lmstudio-dash --plain    # one line per completion, like a filtered tail
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import re
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+LOG_DIR_DEFAULT = Path.home() / ".lmstudio" / "server-logs"
+
+NEEDLES = (
+    "MTP[",
+    "MTP path activated",
+    "Chat completion:",
+    "Prefix cache restore",
+    "SSD prefetch for",
+    "Reserved prefill capacity",
+    "Running chat completion",
+    "Lightning MTP",
+    "Prefill throttled",
+    "Memory pressure level",
+    "Prefill above max_bytes",
+)
+
+TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
+RUN_RE = re.compile(
+    r"\]\[(?P<model>[^\]]+)\] Running chat completion on conversation with (?P<msgs>\d+) messages"
+)
+MTP_ACTIVATED_RE = re.compile(
+    r"MTP path activated for uid=(?P<uid>\d+)"
+    r"(?: \(model has mtp_forward, batch=(?P<batch>\d+), primed=(?P<primed>\d+)\))?"
+)
+LIGHT_RE = re.compile(r"Lightning MTP batch activated for (?P<n>\d+) sequences")
+THROTTLE_RE = re.compile(
+    r"Prefill throttled for (?P<rid>[0-9a-fA-F-]+): chunk (?P<a>\d+) -> (?P<b>\d+) "
+    r"\(usage (?P<usage>[\d.]+)GB.*?per_token=(?P<kb>[\d.]+)KB"
+)
+PRESS_RE = re.compile(
+    r"Memory pressure level: \w+ -> (?P<dst>\w+) \(current=(?P<gb>[\d.]+)GB"
+)
+ABOVE_RE = re.compile(r"Prefill above max_bytes at (?P<tokens>\d+) tokens")
+MTP_RE = re.compile(
+    r"MTP\[(?P<uid>\d+)\] finish=(?P<finish>\S+) tokens=(?P<tokens>\d+) "
+    r"cycles=(?P<cycles>\d+) tok/cycle=(?P<tpc>[\d.]+) "
+    r"accept=(?P<an>\d+)/(?P<ad>\d+) \((?P<ap>[\d.]+)%\) "
+    r"depth\[(?P<depth>[^\]]*)\]\s+"
+    r"(?:d0=(?P<d0>\d+)\s+)?"
+    r"(?:copy=(?P<cn>\d+)/(?P<cd>\d+)\s+)?"
+    r"(?:in (?P<emits>\d+)\s+)?"
+    r"emits\["
+    r"init=(?P<init>\d+),draft=(?P<draft>\d+),bonus=(?P<bonus>\d+),verify=(?P<verify>\d+)\] "
+    r"timing\[backbone=(?P<bb>[\d.]+)ms mtp=(?P<mtp>[\d.]+)ms "
+    r"sample=(?P<sample>[\d.]+)ms cache=(?P<cache>[\d.]+)ms\]"
+)
+CHAT_RE = re.compile(
+    r"Chat completion: model=(?P<model>[^,]+), "
+    r"(?P<tokens>\d+) tokens in (?P<elapsed>[\d.]+)s \((?P<toks>[\d.]+) tok/s\), "
+    r"prompt: (?P<prompt>\d+), finish_reason=(?P<finish>[^,]+), "
+    r"max_tokens=(?P<max>[^,]+), request_max_tokens=(?P<rmax>[^,]+), "
+    r"stream_model_ttft=(?P<ttft>[\d.]+)s, stream_visible_ttft=(?P<vttft>[\d.]+)s"
+)
+PREFIX_RE = re.compile(
+    r"Prefix cache restore for (?P<rid>\S+): source=\w+ cached=(?P<cached>\d+) "
+    r"suffix=(?P<suffix>\d+) blocks=(?P<blocks>\d+) "
+    r"lookup=(?P<lookup>[\d.]+)ms reconstruct=(?P<recon>[\d.]+)ms"
+)
+SSD_RE = re.compile(
+    r"SSD prefetch for \S+ done: \d+/\d+ blocks, "
+    r"(?P<gb>[\d.]+) GB in (?P<sec>[\d.]+)s \((?P<mbs>[\d.]+) MB/s\)"
+)
+PREFILL_RE = re.compile(
+    r"Reserved prefill capacity for (?P<tokens>\d+) tokens across "
+    r"(?P<caches>\d+) caches \(\+(?P<gb>[\d.]+)GB\)"
+)
+DEPTH_RE = re.compile(r"d(\d+)=(\d+)/(\d+)")
+FILE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.(\d+)\.log$")
+
+
+def _f(value: str) -> float:
+    return float(value)
+
+
+def _i(value: str) -> int:
+    return int(value)
+
+
+def _opt_int(value: str) -> int | None:
+    if not value or value in ("None", "null"):
+        return None
+    return int(value)
+
+
+def _g_opt_int(match: re.Match[str], name: str) -> int | None:
+    value = match.group(name)
+    return int(value) if value else None
+
+
+def _add_opt(left: int | None, right: int | None) -> int | None:
+    if left is None and right is None:
+        return None
+    return (left or 0) + (right or 0)
+
+
+def parse_ts(ts: str) -> float | None:
+    if len(ts) < 19:
+        return None
+    try:
+        return datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
+
+
+_PRESSURE_RANK = {"": -1, "ok": 0, "soft": 1, "hard": 2}
+
+
+def pressure_rank(level: str) -> int:
+    return _PRESSURE_RANK.get(level, 0)
+
+
+@dataclass
+class Turn:
+    ts: str = ""
+    model: str = ""
+    messages: int | None = None
+    prompt: int | None = None
+    out_tokens: int | None = None
+    elapsed: float | None = None
+    tok_s: float | None = None
+    finish: str = ""
+    ttft: float | None = None
+    vttft: float | None = None
+    mtp_uid: int | None = None
+    mtp_tokens: int | None = None
+    cycles: int | None = None
+    tok_cycle: float | None = None
+    accept_n: int | None = None
+    accept_d: int | None = None
+    depth: dict[int, tuple[int, int]] = field(default_factory=dict)
+    d0: int | None = None
+    copy_n: int | None = None
+    copy_d: int | None = None
+    emits: int | None = None
+    emit_init: int | None = None
+    emit_draft: int | None = None
+    emit_bonus: int | None = None
+    emit_verify: int | None = None
+    backbone_ms: float | None = None
+    mtp_ms: float | None = None
+    sample_ms: float | None = None
+    cache_ms: float | None = None
+    cached: int | None = None
+    suffix: int | None = None
+    lookup_ms: float | None = None
+    restore_ms: float | None = None
+    ssd_mbs: float | None = None
+    ssd_s: float | None = None
+    ssd_gb: float | None = None
+    prefill_tokens: int | None = None
+    prefill_gb: float | None = None
+    prefill_caches: int | None = None
+    closed: bool = False
+    started: str = ""
+    end_epoch: float | None = None
+    request_id: str = ""
+    batch: int | None = None
+    primed: int | None = None
+    joined: bool = False
+    lightning: int | None = None
+    sessions: int = 1
+    pressure: str = ""
+    throttled: bool = False
+    throttle_from: int | None = None
+    throttle_to: int | None = None
+    per_token_kb: float | None = None
+    ctx_cap: int | None = None
+    prefill_over: int = 0
+    _mtp_parts: int = 0
+
+    @property
+    def has_body(self) -> bool:
+        return self.tok_s is not None or self.accept_n is not None
+
+    @property
+    def accept_pct(self) -> float | None:
+        if not self.accept_d:
+            return None
+        return 100.0 * self.accept_n / self.accept_d
+
+    @property
+    def wall_tok_s(self) -> float | None:
+        if self.out_tokens is None or not self.elapsed:
+            return None
+        return self.out_tokens / self.elapsed
+
+    @property
+    def ttft_share(self) -> float | None:
+        if self.ttft is None or not self.elapsed:
+            return None
+        return self.ttft / self.elapsed
+
+    @property
+    def cache_hit(self) -> float | None:
+        if self.cached is None or self.suffix is None:
+            return None
+        total = self.cached + self.suffix
+        if total <= 0:
+            return None
+        return self.cached / total
+
+    @property
+    def new_per_ttft(self) -> float | None:
+        """Uncached tokens per second of TTFT. Overhead-dominated when suffix is tiny."""
+        if self.suffix is None or not self.ttft:
+            return None
+        return self.suffix / self.ttft
+
+    @property
+    def mtp_overhead(self) -> float | None:
+        parts = (self.backbone_ms, self.mtp_ms, self.sample_ms, self.cache_ms)
+        if any(p is None for p in parts):
+            return None
+        total = sum(parts)
+        if total <= 0:
+            return None
+        return self.mtp_ms / total
+
+
+class Assembler:
+    """Fold interleaved log lines into one Turn per chat completion.
+
+    Several conversations can be in flight together. Lines are bound by MTP
+    uid and prefix-cache request id, and the chat-completion summary is
+    matched back by prompt size (cached + new) and by start time.
+    """
+
+    def __init__(self, keep: int = 300) -> None:
+        self.turns: deque[Turn] = deque(maxlen=keep)
+        self.open: list[Turn] = []
+        self.cur: Turn | None = None
+        self.by_rid: dict[str, Turn] = {}
+        self.by_uid: dict[int, Turn] = {}
+        self.pressure: deque[tuple[float, str, float]] = deque(maxlen=4000)
+        self.lightning: deque[tuple[float, int]] = deque(maxlen=400)
+        self.above: deque[float] = deque(maxlen=4000)
+        self.seen_lines = 0
+        self.emitted = 0
+
+    def active_sessions(self) -> int:
+        # A live session has a prefix-cache request. MTP-only shadows are the
+        # partner sequence's handoff line, not another conversation.
+        bound = [turn for turn in self.open if turn.request_id]
+        if bound:
+            return len(bound)
+        if self.cur is not None and self.cur.messages and not self.cur.closed:
+            return 1
+        return 0
+
+    def feed(self, line: str) -> Turn | None:
+        if not any(n in line for n in NEEDLES):
+            return None
+        self.seen_lines += 1
+        ts_m = TS_RE.match(line)
+        ts = ts_m.group(1) if ts_m else ""
+        epoch = parse_ts(ts) or 0.0
+
+        run = RUN_RE.search(line)
+        if run:
+            turn = Turn(
+                ts=ts,
+                started=ts,
+                model=run.group("model"),
+                messages=_i(run.group("msgs")),
+            )
+            self.open.append(turn)
+            self.cur = turn
+            self._prune_open()
+            return None
+
+        activated = MTP_ACTIVATED_RE.search(line)
+        if activated:
+            self._bind_activation(activated, ts)
+            return None
+
+        mtp = MTP_RE.search(line)
+        if mtp:
+            uid = _i(mtp.group("uid"))
+            # A late-join line belongs to the sequence that yielded, which is
+            # often the other live session. Parking it on its own uid keeps
+            # it from overwriting the request that is still prefilling.
+            finish = mtp.group("finish")
+            # Handoff and calibration describe the other live sequence, or a
+            # side measurement. The completion's own line is finish=stop.
+            if finish in ("late-join-handoff", "batch-standard-calibration"):
+                turn = self._shadow_uid(uid, ts)
+                if finish == "late-join-handoff":
+                    for other in self.open:
+                        other.joined = True
+            else:
+                turn = self._turn_for_stop(uid, ts)
+            self._apply_mtp(turn, mtp)
+            if ts and turn.request_id:
+                turn.ts = ts
+            return None
+
+        prefix = PREFIX_RE.search(line)
+        if prefix:
+            turn = self._bind_rid(prefix.group("rid"), ts)
+            turn.cached = _i(prefix.group("cached"))
+            turn.suffix = _i(prefix.group("suffix"))
+            turn.lookup_ms = _f(prefix.group("lookup"))
+            turn.restore_ms = _f(prefix.group("recon"))
+            return None
+
+        throttle = THROTTLE_RE.search(line)
+        if throttle:
+            turn = self._bind_rid(throttle.group("rid"), ts)
+            turn.throttled = True
+            turn.throttle_from = _i(throttle.group("a"))
+            turn.throttle_to = _i(throttle.group("b"))
+            turn.per_token_kb = _f(throttle.group("kb"))
+            return None
+
+        light = LIGHT_RE.search(line)
+        if light:
+            n = _i(light.group("n"))
+            self.lightning.append((epoch, n))
+            for turn in self.open:
+                if turn.mtp_uid is not None or turn.request_id:
+                    turn.lightning = max(turn.lightning or 1, n)
+                    if n >= 2:
+                        turn.joined = True
+            return None
+
+        press = PRESS_RE.search(line)
+        if press:
+            level = press.group("dst")
+            self.pressure.append((epoch, level, _f(press.group("gb"))))
+            for turn in self.open:
+                if pressure_rank(level) > pressure_rank(turn.pressure):
+                    turn.pressure = level
+            return None
+
+        if ABOVE_RE.search(line):
+            self.above.append(epoch)
+            return None
+
+        if self.cur is None:
+            self.cur = Turn(ts=ts, started=ts)
+            self.open.append(self.cur)
+
+        turn = self.cur
+        if ts and not turn.ts:
+            turn.ts = ts
+
+        ssd = SSD_RE.search(line)
+        if ssd:
+            turn.ssd_gb = _f(ssd.group("gb"))
+            turn.ssd_s = _f(ssd.group("sec"))
+            turn.ssd_mbs = _f(ssd.group("mbs"))
+            return None
+
+        pre = PREFILL_RE.search(line)
+        if pre:
+            turn.prefill_tokens = _i(pre.group("tokens"))
+            turn.prefill_caches = _i(pre.group("caches"))
+            turn.prefill_gb = _f(pre.group("gb"))
+            return None
+
+        chat = CHAT_RE.search(line)
+        if chat:
+            matched = self._match_completion(ts, chat)
+            self._apply_chat(matched, chat)
+            if ts:
+                matched.ts = ts
+                matched.end_epoch = parse_ts(ts)
+            self._decorate(matched)
+            matched.closed = True
+            self._close(matched)
+            self._emit(matched)
+            return matched
+        return None
+
+    def _emit(self, turn: Turn) -> None:
+        self.turns.append(turn)
+        self.emitted += 1
+
+    def _prune_open(self) -> None:
+        if len(self.open) <= 8:
+            return
+        for turn in list(self.open):
+            if len(self.open) <= 8:
+                break
+            if turn is self.cur:
+                continue
+            if turn.mtp_uid is None and not turn.request_id and not turn.has_body:
+                self._discard(turn)
+
+    def _discard(self, turn: Turn) -> None:
+        if turn in self.open:
+            self.open.remove(turn)
+        if turn.request_id and self.by_rid.get(turn.request_id) is turn:
+            del self.by_rid[turn.request_id]
+        if turn.mtp_uid is not None and self.by_uid.get(turn.mtp_uid) is turn:
+            del self.by_uid[turn.mtp_uid]
+        if self.cur is turn:
+            self.cur = self.open[-1] if self.open else None
+
+    def _close(self, turn: Turn) -> None:
+        self._discard(turn)
+        self._prune_open()
+
+    def _bind_rid(self, rid: str, ts: str) -> Turn:
+        rid = rid.rstrip(":")
+        found = self.by_rid.get(rid)
+        if found is not None and not found.closed:
+            self.cur = found
+            return found
+        turn = self._claim(lambda item: not item.request_id, ts)
+        if turn.request_id and turn.request_id != rid:
+            turn = Turn(ts=ts, started=ts)
+            self.open.append(turn)
+        turn.request_id = rid
+        self.by_rid[rid] = turn
+        self.cur = turn
+        return turn
+
+    def _bind_activation(self, activated: re.Match[str], ts: str) -> Turn:
+        uid = _i(activated.group("uid"))
+        primed = _i(activated.group("primed")) if activated.group("primed") else None
+        found = self.by_uid.get(uid)
+        if found is not None and not found.closed:
+            turn = found
+        else:
+            turn = None
+            # primed is the new-token count the draft loop started from.
+            if primed:
+                for item in reversed(self.open):
+                    if item.mtp_uid is not None or item.suffix is None:
+                        continue
+                    if abs(item.suffix - primed) <= 8:
+                        turn = item
+                        break
+            if turn is None:
+                for item in reversed(self.open):
+                    if item.mtp_uid is None and item.request_id:
+                        turn = item
+                        break
+            if turn is None:
+                turn = self._claim(lambda item: item.mtp_uid is None, ts)
+            if turn.mtp_uid is not None and turn.mtp_uid != uid:
+                turn = Turn(ts=ts, started=ts)
+                self.open.append(turn)
+            turn.mtp_uid = uid
+            self.by_uid[uid] = turn
+        if activated.group("batch"):
+            turn.batch = _i(activated.group("batch"))
+        if primed is not None:
+            turn.primed = primed
+        self.cur = turn
+        return turn
+
+    def _shadow_uid(self, uid: int, ts: str) -> Turn:
+        found = self.by_uid.get(uid)
+        if found is not None and not found.closed:
+            return found
+        turn = Turn(ts=ts, started=ts)
+        turn.mtp_uid = uid
+        self.by_uid[uid] = turn
+        self.open.append(turn)
+        return turn
+
+    def _turn_for_stop(self, uid: int, ts: str) -> Turn:
+        found = self.by_uid.get(uid)
+        if found is not None and not found.closed:
+            return found
+        for item in reversed(self.open):
+            if item.mtp_uid is None and item.request_id:
+                item.mtp_uid = uid
+                self.by_uid[uid] = item
+                return item
+        return self._turn_for_uid(uid, ts)
+
+    def _turn_for_uid(self, uid: int, ts: str) -> Turn:
+        found = self.by_uid.get(uid)
+        if found is not None and not found.closed:
+            return found
+        turn = self._claim(lambda item: item.mtp_uid is None, ts)
+        if turn.mtp_uid is not None and turn.mtp_uid != uid:
+            turn = Turn(ts=ts, started=ts)
+            self.open.append(turn)
+        turn.mtp_uid = uid
+        self.by_uid[uid] = turn
+        self.cur = turn
+        return turn
+
+    def _claim(self, free, ts: str) -> Turn:
+        for turn in reversed(self.open):
+            if free(turn):
+                return turn
+        if self.cur is not None and not self.cur.closed and free(self.cur):
+            return self.cur
+        turn = Turn(ts=ts, started=ts)
+        self.open.append(turn)
+        self.cur = turn
+        return turn
+
+    def _match_completion(self, ts: str, chat: re.Match[str]) -> Turn:
+        prompt = _i(chat.group("prompt"))
+        elapsed = _f(chat.group("elapsed"))
+        out_tokens = _i(chat.group("tokens"))
+        end = parse_ts(ts)
+        start = (end - elapsed) if end is not None else None
+        best: Turn | None = None
+        best_score = 1e9
+        for turn in self.open:
+            score = 80.0
+            if (
+                turn.cached is not None
+                and turn.suffix is not None
+                and turn.cached + turn.suffix == prompt
+            ):
+                score -= 50
+            if start is not None and turn.started:
+                began = parse_ts(turn.started)
+                if began is not None:
+                    delta = abs(began - start)
+                    if delta <= 3:
+                        score -= 25
+                        score += delta
+                    else:
+                        score += min(delta, 40)
+            if turn.mtp_tokens and out_tokens and turn.finish not in (
+                "late-join-handoff",
+                "batch-standard-calibration",
+            ):
+                gap = abs(turn.mtp_tokens - out_tokens)
+                limit = max(30, int(out_tokens * 0.08))
+                if gap <= limit:
+                    # MTP is stamped at the end, so its timestamp is not the
+                    # request start. Closeness of the token count carries it.
+                    score -= 50
+                    score += gap / 200.0
+                else:
+                    score += gap / 50.0
+            if score < best_score:
+                best, best_score = turn, score
+        if best is None or best_score > 100:
+            best = Turn(ts=ts, started=ts)
+            self.open.append(best)
+            self.cur = best
+        self._graft_stop(best, out_tokens)
+        return best
+
+    def _graft_stop(self, turn: Turn, out_tokens: int) -> None:
+        """Copy finish=stop stats onto the cache-matched turn when they landed elsewhere."""
+        limit = max(40, int(out_tokens * 0.1))
+
+        def usable(candidate: Turn) -> bool:
+            if not candidate.mtp_tokens or not candidate.accept_d:
+                return False
+            if candidate.finish in ("late-join-handoff", "batch-standard-calibration"):
+                return False
+            return abs(candidate.mtp_tokens - out_tokens) <= limit
+
+        if usable(turn):
+            return
+        best: Turn | None = None
+        best_gap = limit + 1
+        for other in self.open:
+            if other is turn or not usable(other):
+                continue
+            gap = abs((other.mtp_tokens or 0) - out_tokens)
+            if gap < best_gap:
+                best, best_gap = other, gap
+        if best is None:
+            return
+        turn.mtp_uid = best.mtp_uid
+        turn.mtp_tokens = best.mtp_tokens
+        turn.cycles = best.cycles
+        turn.tok_cycle = best.tok_cycle
+        turn.accept_n = best.accept_n
+        turn.accept_d = best.accept_d
+        turn.depth = dict(best.depth)
+        turn.d0 = best.d0
+        turn.copy_n = best.copy_n
+        turn.copy_d = best.copy_d
+        turn.emits = best.emits
+        turn.emit_init = best.emit_init
+        turn.emit_draft = best.emit_draft
+        turn.emit_bonus = best.emit_bonus
+        turn.emit_verify = best.emit_verify
+        turn.backbone_ms = best.backbone_ms
+        turn.mtp_ms = best.mtp_ms
+        turn.sample_ms = best.sample_ms
+        turn.cache_ms = best.cache_ms
+        turn.finish = best.finish or turn.finish
+        turn._mtp_parts = max(turn._mtp_parts, best._mtp_parts)
+        turn.joined = turn.joined or best.joined
+        if best.batch:
+            turn.batch = best.batch
+        if best.primed is not None:
+            turn.primed = best.primed
+        if turn.mtp_uid is not None:
+            self.by_uid[turn.mtp_uid] = turn
+        if not best.request_id:
+            self._discard(best)
+
+    def _decorate(self, turn: Turn) -> None:
+        end = turn.end_epoch
+        if end is None or not turn.elapsed:
+            return
+        start = end - turn.elapsed
+        entering = ""
+        worst = ""
+        for epoch, level, _gb in self.pressure:
+            if epoch < start:
+                entering = level
+                continue
+            if epoch > end + 1:
+                break
+            if pressure_rank(level) >= pressure_rank(worst):
+                worst = level
+        chosen = worst if pressure_rank(worst) >= pressure_rank(entering) else entering
+        if pressure_rank(chosen) > pressure_rank(turn.pressure):
+            turn.pressure = chosen
+        for epoch, n in self.lightning:
+            if start - 1 <= epoch <= end + 1:
+                turn.lightning = max(turn.lightning or 1, n)
+                if n >= 2:
+                    turn.joined = True
+        turn.prefill_over = sum(1 for epoch in self.above if start <= epoch <= end + 1)
+
+    @staticmethod
+    def _apply_mtp(turn: Turn, mtp: re.Match[str]) -> None:
+        uid = _i(mtp.group("uid"))
+        tokens = _i(mtp.group("tokens"))
+        cycles = _i(mtp.group("cycles"))
+        accept_n = _i(mtp.group("an"))
+        accept_d = _i(mtp.group("ad"))
+        depth: dict[int, tuple[int, int]] = {}
+        for level, num, den in DEPTH_RE.findall(mtp.group("depth")):
+            depth[int(level)] = (int(num), int(den))
+        finish = mtp.group("finish")
+        signature = (uid, finish, tokens, cycles, accept_n, accept_d)
+        if getattr(turn, "_mtp_sig", None) == signature:
+            return
+        turn._mtp_sig = signature
+        if finish == "late-join-handoff":
+            turn.joined = True
+        if turn._mtp_parts and turn.mtp_uid == uid:
+            turn.mtp_tokens = (turn.mtp_tokens or 0) + tokens
+            turn.cycles = (turn.cycles or 0) + cycles
+            turn.accept_n = (turn.accept_n or 0) + accept_n
+            turn.accept_d = (turn.accept_d or 0) + accept_d
+            turn.tok_cycle = (turn.mtp_tokens / turn.cycles) if turn.cycles else None
+            for level, pair in depth.items():
+                prev_n, prev_d = turn.depth.get(level, (0, 0))
+                turn.depth[level] = (prev_n + pair[0], prev_d + pair[1])
+            turn.d0 = _add_opt(turn.d0, _g_opt_int(mtp, "d0"))
+            turn.copy_n = _add_opt(turn.copy_n, _g_opt_int(mtp, "cn"))
+            turn.copy_d = _add_opt(turn.copy_d, _g_opt_int(mtp, "cd"))
+            turn.emits = _add_opt(turn.emits, _g_opt_int(mtp, "emits"))
+            turn.emit_init = (turn.emit_init or 0) + _i(mtp.group("init"))
+            turn.emit_draft = (turn.emit_draft or 0) + _i(mtp.group("draft"))
+            turn.emit_bonus = (turn.emit_bonus or 0) + _i(mtp.group("bonus"))
+            turn.emit_verify = (turn.emit_verify or 0) + _i(mtp.group("verify"))
+            turn.backbone_ms = (turn.backbone_ms or 0) + _f(mtp.group("bb"))
+            turn.mtp_ms = (turn.mtp_ms or 0) + _f(mtp.group("mtp"))
+            turn.sample_ms = (turn.sample_ms or 0) + _f(mtp.group("sample"))
+            turn.cache_ms = (turn.cache_ms or 0) + _f(mtp.group("cache"))
+            if finish != "late-join-handoff":
+                turn.finish = finish
+        else:
+            turn.mtp_uid = uid
+            turn.mtp_tokens = tokens
+            turn.cycles = cycles
+            turn.tok_cycle = _f(mtp.group("tpc"))
+            turn.accept_n = accept_n
+            turn.accept_d = accept_d
+            turn.d0 = _g_opt_int(mtp, "d0")
+            turn.copy_n = _g_opt_int(mtp, "cn")
+            turn.copy_d = _g_opt_int(mtp, "cd")
+            turn.emits = _g_opt_int(mtp, "emits")
+            turn.emit_init = _i(mtp.group("init"))
+            turn.emit_draft = _i(mtp.group("draft"))
+            turn.emit_bonus = _i(mtp.group("bonus"))
+            turn.emit_verify = _i(mtp.group("verify"))
+            turn.backbone_ms = _f(mtp.group("bb"))
+            turn.mtp_ms = _f(mtp.group("mtp"))
+            turn.sample_ms = _f(mtp.group("sample"))
+            turn.cache_ms = _f(mtp.group("cache"))
+            turn.depth = depth
+            if not turn.finish or turn.finish == "late-join-handoff":
+                turn.finish = finish
+        turn._mtp_parts += 1
+
+    @staticmethod
+    def _apply_chat(turn: Turn, chat: re.Match[str]) -> None:
+        if not turn.model or turn.model.startswith("lmstudio-"):
+            # Prefer the short name captured from "Running chat completion".
+            if not turn.model:
+                turn.model = chat.group("model")
+        turn.out_tokens = _i(chat.group("tokens"))
+        turn.elapsed = _f(chat.group("elapsed"))
+        turn.tok_s = _f(chat.group("toks"))
+        turn.prompt = _i(chat.group("prompt"))
+        turn.finish = chat.group("finish")
+        turn.ttft = _f(chat.group("ttft"))
+        turn.vttft = _f(chat.group("vttft"))
+        turn.ctx_cap = _opt_int(chat.group("rmax"))
+
+
+def file_sort_key(path: Path) -> tuple:
+    match = FILE_RE.search(path.name)
+    if match:
+        return (match.group(1), int(match.group(2)), path.name)
+    return ("", 0, path.name)
+
+
+def discover_logs(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    files = [p for p in root.glob("*/*.log") if p.is_file()]
+    files.sort(key=file_sort_key)
+    return files
+
+
+class LogFollower:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.path: Path | None = None
+        self._fh = None
+        self._buf = ""
+        self._offset = 0
+        self._newest_cache: Path | None = None
+        self._newest_at = 0.0
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def read_file(self, path: Path, assembler: Assembler) -> int:
+        count_before = len(assembler.turns)
+        with path.open("r", errors="replace") as handle:
+            for line in handle:
+                assembler.feed(line)
+        return len(assembler.turns) - count_before
+
+    def follow_from_start(self, path: Path, assembler: Assembler) -> None:
+        """Parse what is already in path, then keep the handle at EOF for poll()."""
+        self._open(path, offset=0)
+        self._drain(assembler)
+
+    def poll(self, assembler: Assembler) -> int:
+        """Read newly appended bytes. Roll onto a newer log file. Returns new turns."""
+        before = len(assembler.turns)
+        newest = self._newest()
+        if newest is None:
+            return 0
+        if self.path != newest:
+            self._drain(assembler)
+            # Read the new file from the start on this same handle so bytes
+            # written while we notice the rotation are not skipped.
+            self.follow_from_start(newest, assembler)
+        else:
+            self._drain(assembler)
+        return len(assembler.turns) - before
+
+    def _newest(self) -> Path | None:
+        now = time.monotonic()
+        if self._newest_cache is not None and now - self._newest_at < 0.5:
+            return self._newest_cache
+        files = discover_logs(self.root)
+        self._newest_cache = files[-1] if files else None
+        self._newest_at = now
+        return self._newest_cache
+
+    def _open(self, path: Path, offset: int) -> None:
+        self.close()
+        self.path = path
+        self._fh = path.open("r", errors="replace")
+        self._fh.seek(offset)
+        self._offset = offset
+        self._buf = ""
+
+    def _drain(self, assembler: Assembler) -> None:
+        if self._fh is None or self.path is None:
+            return
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return
+        if size < self._offset:
+            self._open(self.path, 0)
+            size = self.path.stat().st_size
+        if size == self._offset:
+            return
+        self._fh.seek(self._offset)
+        chunk = self._fh.read()
+        self._offset = self._fh.tell()
+        if not chunk:
+            return
+        self._buf += chunk
+        lines = self._buf.split("\n")
+        self._buf = lines.pop()
+        for line in lines:
+            assembler.feed(line)
+
+
+def median(values: list[float]) -> float | None:
+    nums = sorted(values)
+    if not nums:
+        return None
+    mid = len(nums) // 2
+    if len(nums) % 2:
+        return nums[mid]
+    return (nums[mid - 1] + nums[mid]) / 2
+
+
+def _nums(turns: list[Turn], pick) -> list[float]:
+    out = []
+    for turn in turns:
+        value = pick(turn)
+        if value is not None:
+            out.append(value)
+    return out
+
+
+def weighted_accept(turns: list[Turn]) -> tuple[int, int, float | None]:
+    num = sum(t.accept_n or 0 for t in turns if t.accept_d)
+    den = sum(t.accept_d or 0 for t in turns if t.accept_d)
+    pct = (100.0 * num / den) if den else None
+    return num, den, pct
+
+
+def depth_accept(turns: list[Turn], level: int) -> tuple[int, int, float | None]:
+    num = den = 0
+    for turn in turns:
+        pair = turn.depth.get(level)
+        if not pair or pair[1] <= 0:
+            continue
+        num += pair[0]
+        den += pair[1]
+    pct = (100.0 * num / den) if den else None
+    return num, den, pct
+
+
+def token_weighted_tok_s(turns: list[Turn]) -> float | None:
+    num = 0.0
+    den = 0
+    for turn in turns:
+        if turn.tok_s is None or not turn.out_tokens:
+            continue
+        num += turn.tok_s * turn.out_tokens
+        den += turn.out_tokens
+    if not den:
+        return None
+    return num / den
+
+
+def fmt_tokens(value: int | None) -> str:
+    if value is None:
+        return "—"
+    if abs(value) >= 100_000:
+        return f"{value / 1000:.1f}k"
+    if abs(value) >= 10_000:
+        return f"{value / 1000:.1f}k"
+    return f"{value:,}"
+
+
+def fmt_pct(value: float | None, digits: int = 1) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}%"
+
+
+def fmt_num(value: float | None, digits: int = 1) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def fmt_ms(value: float | None) -> str:
+    if value is None:
+        return "—"
+    if value >= 100:
+        return f"{value:.0f}ms"
+    return f"{value:.1f}ms"
+
+
+def fmt_secs(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.2f}s"
+
+
+def clock(ts: str) -> str:
+    if len(ts) >= 19:
+        return ts[11:19]
+    return ts or "--:--:--"
+
+
+def ratio_bar(pct: float | None, width: int = 12) -> str:
+    if pct is None or width <= 0:
+        return "·" * width
+    filled = int(round(max(0.0, min(100.0, pct)) / 100 * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def sparkline(values: list[float], width: int) -> str:
+    if width <= 0 or not values:
+        return ""
+    sample = values[-width:]
+    lo = min(sample)
+    hi = max(sample)
+    span = hi - lo
+    glyphs = "▁▂▃▄▅▆▇█"
+    out = []
+    for value in sample:
+        if span == 0:
+            index = len(glyphs) // 2
+        else:
+            index = int((value - lo) / span * (len(glyphs) - 1))
+        out.append(glyphs[index])
+    return "".join(out)
+
+
+def accept_color(pct: float | None) -> str:
+    if pct is None:
+        return "dim"
+    if pct >= 70:
+        return "green"
+    if pct >= 45:
+        return "yellow"
+    return "red"
+
+
+def ttft_color(seconds: float | None) -> str:
+    if seconds is None:
+        return "dim"
+    if seconds < 0.5:
+        return "green"
+    if seconds < 1.5:
+        return "yellow"
+    return "red"
+
+
+def prefill_note(turn: Turn) -> str:
+    """Explain TTFT without pretending a tiny cache suffix is a prefill rate."""
+    hit = turn.cache_hit
+    if hit is None and turn.ttft is None:
+        return "no prefill detail on this turn"
+    if hit is not None and hit >= 0.99 and turn.suffix is not None and turn.ttft is not None:
+        restore_s = (turn.restore_ms or 0.0) / 1000.0
+        other = max(0.0, turn.ttft - restore_s)
+        if turn.suffix < 256:
+            return (
+                f"cache hit {hit:.2%} — {turn.suffix} new tokens, not a full prefill. "
+                f"restore {fmt_ms(turn.restore_ms)} of TTFT {fmt_secs(turn.ttft)}; "
+                f"the other {other:.2f}s is scheduling plus first tokens"
+            )
+        rate = (turn.suffix / other) if other > 0.05 else None
+        rate_s = f", ~{rate:.0f} new tok/s after restore" if rate else ""
+        return (
+            f"cache hit {hit:.2%} — {fmt_tokens(turn.suffix)} new tokens prefilled "
+            f"after restore {fmt_ms(turn.restore_ms)} inside TTFT {fmt_secs(turn.ttft)}{rate_s}"
+        )
+    if hit is not None and hit >= 0.50 and turn.suffix is not None and turn.ttft:
+        rate = turn.suffix / turn.ttft
+        return (
+            f"partial cache {hit:.0%} — {fmt_tokens(turn.suffix)} new tokens "
+            f"inside TTFT {fmt_secs(turn.ttft)} (~{rate:.0f} tok/s, includes overhead)"
+        )
+    if turn.suffix and turn.ttft and (hit is None or hit < 0.50):
+        rate = turn.suffix / turn.ttft
+        return (
+            f"cold prefill ~{rate:.0f} tok/s over TTFT "
+            f"({fmt_tokens(turn.suffix)} new tokens in {fmt_secs(turn.ttft)})"
+        )
+    if turn.ttft is not None and turn.prompt is not None:
+        return f"TTFT {fmt_secs(turn.ttft)} for prompt {fmt_tokens(turn.prompt)}"
+    return ""
+
+
+def session_prefill_note(turns: list[Turn]) -> str:
+    if not turns:
+        return "waiting for a chat completion"
+    ttft = sum(t.ttft or 0 for t in turns)
+    elapsed = sum(t.elapsed or 0 for t in turns)
+    share = (ttft / elapsed) if elapsed else None
+    hits = [t.cache_hit for t in turns if t.cache_hit is not None]
+    suffixes = [t.suffix for t in turns if t.suffix is not None]
+    restores = [t.restore_ms for t in turns if t.restore_ms is not None]
+    parts = []
+    biggest = max(turns, key=lambda turn: turn.suffix or -1)
+    if biggest.suffix is not None and biggest.suffix >= 1000 and biggest.ttft:
+        rate = biggest.suffix / biggest.ttft
+        parts.append(
+            f"largest prefill {fmt_tokens(biggest.suffix)} in TTFT {fmt_secs(biggest.ttft)} "
+            f"(~{rate:.0f} tok/s over TTFT)"
+        )
+    if share is not None:
+        parts.append(f"TTFT is {share:.0%} of wall time")
+    if hits:
+        parts.append(f"median cache hit {median(hits):.2%}")
+    if suffixes:
+        parts.append(f"median new tokens {median(suffixes):.0f}")
+    if restores:
+        parts.append(f"median restore {fmt_ms(median(restores))}")
+    return " · ".join(parts)
+
+
+# Context buckets follow the knee observed on this machine: decode and
+# accept slide from ~30k to ~90k, then prefill (new tokens / TTFT) falls
+# off once the cached context is past ~150k.
+CONTEXT_BUCKETS: tuple[tuple[int, int, str], ...] = (
+    (0, 40_000, "<40k"),
+    (40_000, 70_000, "40–70k"),
+    (70_000, 100_000, "70–100k"),
+    (100_000, 150_000, "100–150k"),
+    (150_000, 10**12, "150k+"),
+)
+
+ZONE_COLOR = {
+    "sweet": "green",
+    "decay": "yellow",
+    "cliff": "red",
+    "thin": "dim",
+    "busy": "yellow",
+}
+
+
+def fmt_rate(value: float | None) -> str:
+    if value is None:
+        return "—"
+    if value >= 1000:
+        return f"{value / 1000:.1f}k"
+    return f"{value:.0f}"
+
+
+def _bucket_of(prompt: int | None) -> tuple[int, int, str] | None:
+    if prompt is None:
+        return None
+    for lo, hi, label in CONTEXT_BUCKETS:
+        if lo <= prompt < hi:
+            return lo, hi, label
+    return None
+
+
+def _peak_sessions(
+    start: float,
+    end: float,
+    spans: list[tuple[float, float, Turn]],
+    this: Turn,
+) -> int:
+    events: list[tuple[float, int]] = []
+    for other_start, other_end, other in spans:
+        if other is this:
+            continue
+        lo = max(start, other_start)
+        hi = min(end, other_end)
+        if hi - lo <= 2.0:
+            continue
+        events.append((lo, 1))
+        events.append((hi, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+    current = 1
+    peak = 1
+    for _when, delta in events:
+        current += delta
+        if current > peak:
+            peak = current
+    return peak
+
+
+def annotate_sessions(turns: list[Turn]) -> None:
+    """Count generations whose wall intervals overlap, and honor engine batch size.
+
+    Touching endpoints (one request finishing as the next starts) are not
+    overlap. Two seconds avoids second-resolution fuzz in the log timestamps.
+    """
+    spans: list[tuple[float, float, Turn]] = []
+    for turn in turns:
+        if turn.end_epoch is None or not turn.elapsed:
+            continue
+        spans.append((turn.end_epoch - turn.elapsed, turn.end_epoch, turn))
+    for turn in turns:
+        n = 1
+        if turn.batch and turn.batch > n:
+            n = turn.batch
+        if turn.lightning and turn.lightning > n:
+            n = turn.lightning
+        if turn.joined and n < 2:
+            n = 2
+        if turn.end_epoch is not None and turn.elapsed:
+            start = turn.end_epoch - turn.elapsed
+            end = turn.end_epoch
+            # Peak overlap, not the count of requests that touched this one.
+            # A long generation can overlap many sequential partners and still
+            # only have shared the engine with one of them at a time.
+            n = max(n, _peak_sessions(start, end, spans, turn))
+        turn.sessions = n
+
+
+def pearson(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 6 or n != len(ys):
+        return None
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    dx = sum((x - mean_x) ** 2 for x in xs) ** 0.5
+    dy = sum((y - mean_y) ** 2 for y in ys) ** 0.5
+    if dx == 0 or dy == 0:
+        return None
+    return num / (dx * dy)
+
+
+def _outlier_ids(turns: list[Turn]) -> set[int]:
+    """Hold out a long-context tok/cycle that sits far above the pack.
+
+    A single ~12 tok/cycle row at 190k+ is a measurement glitch relative to
+    the 2–4 tok/cycle plateau. Short contexts can legitimately speculate that
+    fast, so those stay in the curve.
+    """
+    cycles = [
+        turn.tok_cycle
+        for turn in turns
+        if turn.tok_cycle is not None and turn.prompt is not None and turn.tok_s is not None
+    ]
+    med = median([value for value in cycles if value is not None])
+    found: set[int] = set()
+    if med is None or len(cycles) < 5:
+        return found
+    for turn in turns:
+        if turn.tok_cycle is None or turn.prompt is None:
+            continue
+        if turn.tok_cycle >= 8 and turn.prompt >= 100_000 and turn.tok_cycle > med * 2:
+            found.add(id(turn))
+    return found
+
+
+@dataclass
+class BucketStat:
+    label: str
+    lo: int
+    hi: int
+    n: int
+    decode: float | None
+    accept: float | None
+    tpc: float | None
+    prefill: float | None
+    zone: str
+
+
+@dataclass
+class ParallelStat:
+    sessions: int
+    n: int
+    decode: float | None
+    solo_decode: float | None
+    accept: float | None
+    prefill: float | None
+
+
+@dataclass
+class Dial:
+    effect: float
+    text: str
+
+
+@dataclass
+class SweetSpot:
+    solo: list[BucketStat]
+    parallel: list[ParallelStat]
+    dials: list[Dial]
+    target: str
+    bend: str
+    outliers: int
+    cap: int | None
+    corr_decode: float | None
+    corr_accept: float | None
+
+
+def _paired(turns: list[Turn], flag) -> tuple[list[Turn], list[Turn]]:
+    """Split on flag inside one session-count, so concurrency does not pose as another dial."""
+    groups: dict[int, list[Turn]] = {}
+    for turn in turns:
+        groups.setdefault(turn.sessions, []).append(turn)
+    best_on: list[Turn] = []
+    best_off: list[Turn] = []
+    best_n = 0
+    for group in groups.values():
+        on = [turn for turn in group if flag(turn)]
+        off = [turn for turn in group if not flag(turn)]
+        if len(on) < 2 or len(off) < 2:
+            continue
+        if len(group) > best_n:
+            best_on, best_off, best_n = on, off, len(group)
+    return best_on, best_off
+
+
+def _stat(group: list[Turn]) -> tuple[float | None, float | None, float | None, float | None]:
+    _num, _den, accept = weighted_accept(group)
+    return (
+        token_weighted_tok_s(group),
+        accept,
+        median(_nums(group, lambda turn: turn.tok_cycle)),
+        median(_nums(group, lambda turn: turn.new_per_ttft)),
+    )
+
+
+def analyze(turns: list[Turn]) -> SweetSpot:
+    annotate_sessions(turns)
+    outlier_ids = _outlier_ids(turns)
+    usable: list[Turn] = []
+    for turn in turns:
+        if turn.prompt is None or turn.tok_s is None:
+            continue
+        if id(turn) in outlier_ids:
+            continue
+        usable.append(turn)
+    solo_turns = [turn for turn in usable if turn.sessions <= 1]
+    parallel_turns = [turn for turn in usable if turn.sessions >= 2]
+    grouped: dict[str, list[Turn]] = {label: [] for _lo, _hi, label in CONTEXT_BUCKETS}
+    for turn in solo_turns:
+        found = _bucket_of(turn.prompt)
+        if found:
+            grouped[found[2]].append(turn)
+
+    raw: list[BucketStat] = []
+    for lo, hi, label in CONTEXT_BUCKETS:
+        group = grouped[label]
+        decode, accept, tpc, prefill = _stat(group)
+        raw.append(BucketStat(label, lo, hi, len(group), decode, accept, tpc, prefill, ""))
+
+    filled = [bucket for bucket in raw if bucket.n >= 2 and bucket.decode]
+    peak = max(filled, key=lambda bucket: bucket.decode or 0) if filled else None
+    healthy_values = [
+        bucket.prefill
+        for bucket in raw
+        if bucket.n >= 2 and bucket.prefill is not None and bucket.hi <= 100_000
+    ]
+    if not healthy_values:
+        healthy_values = [
+            bucket.prefill
+            for bucket in raw
+            if bucket.n >= 2 and bucket.prefill is not None and bucket.lo < 100_000
+        ]
+    healthy_prefill = median([value for value in healthy_values if value is not None])
+
+    def prefill_collapsed(bucket: BucketStat) -> bool:
+        if healthy_prefill is None or bucket.prefill is None or bucket.n < 2:
+            return False
+        return bucket.lo >= 100_000 and bucket.prefill < healthy_prefill * 0.55
+
+    knee: BucketStat | None = None
+    for bucket in raw:
+        if peak is None or bucket.n < 2 or not bucket.decode or bucket.lo <= peak.lo:
+            continue
+        accept_drop = (
+            peak.accept is not None
+            and bucket.accept is not None
+            and peak.accept - bucket.accept >= 8
+        )
+        if bucket.decode < (peak.decode or 0) * 0.90 or accept_drop or prefill_collapsed(bucket):
+            knee = bucket
+            break
+
+    for bucket in raw:
+        if bucket.n == 0:
+            continue
+        if bucket.n < 2 or peak is None or not bucket.decode or not peak.decode:
+            bucket.zone = "thin"
+            continue
+        accept_drop = (
+            peak.accept is not None
+            and bucket.accept is not None
+            and bucket.lo > peak.lo
+            and peak.accept - bucket.accept >= 8
+        )
+        # The decode plateau after the knee stays "decay". "Cliff" is the
+        # prefill rate falling over once cached context gets large.
+        if prefill_collapsed(bucket):
+            bucket.zone = "cliff"
+        elif bucket.decode < peak.decode * 0.90 or accept_drop:
+            bucket.zone = "decay"
+        else:
+            bucket.zone = "sweet"
+
+    parallel_stats: list[ParallelStat] = []
+    by_sessions: dict[int, list[Turn]] = {}
+    for turn in parallel_turns:
+        by_sessions.setdefault(turn.sessions, []).append(turn)
+    for sessions in sorted(by_sessions):
+        group = by_sessions[sessions]
+        decode, accept, _tpc, prefill = _stat(group)
+        same: list[Turn] = []
+        for turn in group:
+            found = _bucket_of(turn.prompt)
+            if found:
+                same.extend(grouped[found[2]])
+        # One solo neighbor is not a baseline; it is usually the request
+        # that had not yet been joined when the log line closed.
+        solo_decode = token_weighted_tok_s(same) if len(same) >= 2 else None
+        parallel_stats.append(
+            ParallelStat(
+                sessions,
+                len(group),
+                decode,
+                solo_decode,
+                accept,
+                prefill,
+            )
+        )
+
+    decoded = [turn for turn in solo_turns if turn.prompt is not None and turn.tok_s is not None]
+    corr_decode = pearson(
+        [float(turn.prompt or 0) for turn in decoded],
+        [float(turn.tok_s or 0) for turn in decoded],
+    )
+    accept_pairs = [
+        (turn.tok_s, turn.accept_pct)
+        for turn in solo_turns
+        if turn.tok_s is not None and turn.accept_pct is not None
+    ]
+    corr_accept = pearson(
+        [float(tok_s) for tok_s, _accept in accept_pairs],
+        [float(accept) for _tok_s, accept in accept_pairs],
+    )
+
+    caps = [turn.ctx_cap for turn in usable if turn.ctx_cap]
+    cap = max(set(caps), key=caps.count) if caps else None
+
+    dials: list[Dial] = []
+    context_effect = 0.0
+    if knee is not None and peak is not None and peak.decode and knee.decode is not None:
+        if knee.decode < peak.decode:
+            context_effect = (peak.decode - knee.decode) / peak.decode
+            dials.append(Dial(context_effect, f"context {context_effect:.0%} decode by {knee.label}"))
+
+    parallel_effect = 0.0
+    parallel_text = ""
+    sampled = [stat for stat in parallel_stats if stat.n >= 2]
+    pool = sampled or parallel_stats
+    for stat in pool:
+        if stat.decode is None or not stat.solo_decode:
+            continue
+        effect = (stat.solo_decode - stat.decode) / stat.solo_decode
+        if effect > parallel_effect:
+            parallel_effect = effect
+            parallel_text = f"{stat.sessions} sessions {effect:.0%} decode"
+    if parallel_text and parallel_effect >= 0.08:
+        dials.append(Dial(parallel_effect, parallel_text))
+    elif len(parallel_stats) >= 2:
+        # No solo baseline: compare the quietest batch with the busiest one.
+        fast = min(parallel_stats, key=lambda stat: stat.sessions)
+        slow = max(parallel_stats, key=lambda stat: stat.sessions)
+        if (
+            fast is not slow
+            and fast.n >= 2
+            and slow.n >= 2
+            and fast.decode
+            and slow.decode
+            and fast.decode > slow.decode
+        ):
+            effect = (fast.decode - slow.decode) / fast.decode
+            dials.append(
+                Dial(
+                    effect,
+                    f"{fast.sessions}→{slow.sessions} sessions {effect:.0%} decode "
+                    f"({fast.decode:.0f}→{slow.decode:.0f})",
+                )
+            )
+
+    throttled, calm = _paired(usable, lambda turn: turn.throttled)
+    throttled = [turn for turn in throttled if turn.ttft]
+    calm = [turn for turn in calm if turn.ttft]
+    if len(throttled) >= 2 and len(calm) >= 2:
+        calm_ttft = median([turn.ttft for turn in calm if turn.ttft]) or 0
+        hot_ttft = median([turn.ttft for turn in throttled if turn.ttft]) or 0
+        if calm_ttft > 0 and hot_ttft / calm_ttft >= 1.8:
+            ratio = hot_ttft / calm_ttft
+            kbs = [turn.per_token_kb for turn in throttled if turn.per_token_kb]
+            kb_note = ""
+            if kbs:
+                if max(kbs) - min(kbs) > 40:
+                    kb_note = f", KV {min(kbs):.0f}–{max(kbs):.0f} KB/tok"
+                else:
+                    kb_note = f", KV {median(kbs):.0f} KB/tok"
+            dials.append(Dial(min(0.95, 1 - 1 / ratio), f"prefill throttle ×{ratio:.1f} TTFT{kb_note}"))
+
+    kv_pairs = [(turn.prompt or 0, turn.per_token_kb) for turn in usable if turn.per_token_kb]
+    if len(kv_pairs) >= 2 and not any("KV" in dial.text for dial in dials):
+        kv_values = [kb for _prompt, kb in kv_pairs if kb is not None]
+        if kv_values and max(kv_values) >= min(kv_values) * 1.4:
+            dials.append(
+                Dial(0.12, f"KV {min(kv_values):.0f}–{max(kv_values):.0f} KB/tok as context grows")
+            )
+
+    hard, calm_mem = _paired(usable, lambda turn: turn.pressure == "hard")
+    if len(hard) >= 2 and len(calm_mem) >= 2:
+        hard_decode = token_weighted_tok_s(hard)
+        calm_decode = token_weighted_tok_s(calm_mem)
+        if hard_decode and calm_decode and calm_decode > hard_decode:
+            effect = (calm_decode - hard_decode) / calm_decode
+            if effect >= 0.10:
+                dials.append(Dial(effect, f"mem hard {effect:.0%} decode"))
+
+    if cap and knee is not None and knee.lo < cap * 0.9:
+        dials.append(Dial(0.14, f"ctx cap {fmt_tokens(cap)} sits past the knee"))
+    elif cap:
+        utils = [
+            turn.prompt / turn.ctx_cap
+            for turn in usable
+            if turn.prompt and turn.ctx_cap
+        ]
+        util = median(utils)
+        if util is not None and util >= 0.80:
+            dials.append(Dial(0.20, f"prompts fill {util:.0%} of the {fmt_tokens(cap)} cap"))
+
+    dials.sort(key=lambda dial: dial.effect, reverse=True)
+
+    if not usable:
+        target = "waiting for completions to place the sweet spot"
+    elif peak is not None and peak.decode:
+        target = (
+            f"tweak toward solo, {peak.label} context — "
+            f"{peak.decode:.0f} tok/s, accept {fmt_pct(peak.accept, 0)}, "
+            f"{fmt_rate(peak.prefill)} new/TTFT"
+        )
+    elif parallel_turns:
+        prompts = [turn.prompt for turn in parallel_turns if turn.prompt is not None]
+        cap_bit = ""
+        if cap and prompts:
+            util = median([prompt / cap for prompt in prompts])
+            if util is not None and util >= 0.75:
+                cap_bit = f", filling {util:.0%} of the {fmt_tokens(cap)} cap"
+        headline = max(parallel_stats, key=lambda stat: stat.n) if parallel_stats else None
+        if headline and headline.decode:
+            target = (
+                f"tweak toward 1 session{cap_bit} — "
+                f"{headline.sessions}-way decode {headline.decode:.0f} tok/s "
+                f"(n={headline.n}), accept {fmt_pct(headline.accept, 0)}, "
+                f"{fmt_rate(headline.prefill)} new/TTFT"
+            )
+        else:
+            target = f"tweak toward 1 session{cap_bit}"
+    else:
+        target = f"{len(usable)} turns in, still filling context buckets"
+
+    bend_bits: list[str] = []
+    if knee is not None and peak is not None and peak.decode and knee.decode:
+        bend_bits.append(
+            f"{knee.label} is {knee.zone} at {knee.decode:.0f} tok/s "
+            f"({knee.decode / peak.decode - 1:+.0%})"
+        )
+        if (
+            peak.accept is not None
+            and knee.accept is not None
+            and peak.accept - knee.accept >= 5
+        ):
+            bend_bits.append(
+                f"accept {peak.accept:.0f}%→{knee.accept:.0f}%, "
+                f"t/cyc {fmt_num(peak.tpc, 1)}→{fmt_num(knee.tpc, 1)}"
+            )
+    cliff = next((bucket for bucket in raw if bucket.zone == "cliff" and bucket.n >= 2), None)
+    if cliff is not None and cliff is not knee and cliff.prefill:
+        bend_bits.append(f"prefill {fmt_rate(cliff.prefill)} new/TTFT at {cliff.label}")
+    if corr_decode is not None and corr_decode <= -0.45:
+        bend_bits.append(f"corr(decode, context) {corr_decode:+.2f}")
+    if corr_accept is not None and corr_accept >= 0.45:
+        bend_bits.append(f"decode moves with accept (r={corr_accept:+.2f})")
+    if len(outlier_ids):
+        bend_bits.append(f"held out {len(outlier_ids)} long-context t/cyc≥8")
+
+    return SweetSpot(
+        solo=[bucket for bucket in raw if bucket.n],
+        parallel=parallel_stats,
+        dials=dials,
+        target=target,
+        bend=" · ".join(bend_bits),
+        outliers=len(outlier_ids),
+        cap=cap,
+        corr_decode=corr_decode,
+        corr_accept=corr_accept,
+    )
+
+
+def row_zone(turn: Turn, spot: SweetSpot) -> str:
+    if turn.sessions >= 2:
+        return "busy"
+    if turn.prompt is None:
+        return ""
+    for bucket in spot.solo:
+        if bucket.lo <= turn.prompt < bucket.hi:
+            return bucket.zone
+    return ""
+
+
+def sweet_lines(spot: SweetSpot, width: int, compact: bool) -> list[Line]:
+    lines: list[Line] = []
+    tone = "green"
+    if spot.dials and spot.dials[0].effect >= 0.25:
+        tone = "yellow"
+    lines.append(ln(("SWEET SPOT  ", "title"), (fit(spot.target, max(0, width - 12)), tone)))
+    if spot.bend:
+        lines.append(plain(fit(spot.bend, width), "yellow"))
+    if compact or width < 72:
+        if spot.dials:
+            lines.append(plain(fit("dials  " + "   ".join(dial.text for dial in spot.dials[:3]), width), "yellow"))
+        return lines
+    header = f"{'CTX':<8} {'N':>3}  {'DECODE':>6}  {'ACCEPT':>6}  {'T/CYC':>5}  {'NEW/TTFT':>8}  ZONE"
+    lines.append(plain(fit(header, width), "dim"))
+    if not spot.solo:
+        lines.append(plain("no solo completions in this window — raise --seed to place the context knee", "dim"))
+    for bucket in spot.solo:
+        row = (
+            f"{bucket.label:<8} {bucket.n:>3}  {fmt_num(bucket.decode):>6}  "
+            f"{fmt_pct(bucket.accept, 0):>6}  {fmt_num(bucket.tpc, 2):>5}  "
+            f"{fmt_rate(bucket.prefill):>8}  {bucket.zone or '—'}"
+        )
+        lines.append(plain(fit(row, width), ZONE_COLOR.get(bucket.zone, "text")))
+    for stat in spot.parallel:
+        if stat.solo_decode and stat.decode is not None:
+            gap = stat.decode / stat.solo_decode - 1
+            compared = f" vs solo {stat.solo_decode:.0f} ({gap:+.0%})"
+        else:
+            compared = " (solo baseline still thin)"
+        text = (
+            f"{stat.sessions} sessions  n={stat.n}  decode {fmt_num(stat.decode)}"
+            f"{compared}  accept {fmt_pct(stat.accept, 0)}  new/TTFT {fmt_rate(stat.prefill)}"
+        )
+        lines.append(plain(fit(text, width), "yellow"))
+    if spot.dials:
+        parts: Line = [("dials  ", "dim")]
+        for index, dial in enumerate(spot.dials[:4]):
+            if index:
+                parts.append(("   ", "dim"))
+            if index == 0 and dial.effect >= 0.30:
+                color = "red"
+            elif index == 0:
+                color = "yellow"
+            else:
+                color = "text"
+            parts.append((dial.text, color))
+        lines.append(clip_line(parts, width))
+    return lines
+
+
+def one_line(turn: Turn) -> str:
+    accept = "—"
+    if turn.accept_n is not None and turn.accept_d is not None:
+        accept = f"{turn.accept_n}/{turn.accept_d} ({fmt_pct(turn.accept_pct)})"
+    depths = []
+    for level in sorted(turn.depth):
+        num, den = turn.depth[level]
+        depths.append(f"d{level}={num}/{den}")
+    depth_s = " ".join(depths) if depths else "depth —"
+    cache = "—"
+    if turn.cached is not None and turn.suffix is not None:
+        cache = f"{turn.cached}+{turn.suffix}"
+    return (
+        f"{clock(turn.ts)}  MTP accept {accept}  "
+        f"tok/cycle {fmt_num(turn.tok_cycle, 2)}  {depth_s}  "
+        f"decode {fmt_num(turn.tok_s)} tok/s  "
+        f"wall {fmt_num(turn.wall_tok_s)}  "
+        f"{turn.out_tokens if turn.out_tokens is not None else '—'} tok "
+        f"in {fmt_secs(turn.elapsed)}  "
+        f"ttft {fmt_secs(turn.ttft)}  "
+        f"prompt {turn.prompt if turn.prompt is not None else '—'}  "
+        f"cache {cache}  restore {fmt_ms(turn.restore_ms)}  "
+        f"ssd {fmt_num(turn.ssd_mbs, 0)} MB/s  "
+        f"ses {turn.sessions}  prefill {fmt_rate(turn.new_per_ttft)}  "
+        f"{'throttled  ' if turn.throttled else ''}"
+        f"{('mem ' + turn.pressure + '  ') if turn.pressure in ('soft', 'hard') else ''}"
+        f"{turn.finish or '—'}"
+    )
+
+
+# --- rendering -------------------------------------------------------------
+
+Span = tuple[str, str]  # text, color name
+Line = list[Span]
+
+
+def ln(*spans: Span) -> Line:
+    return list(spans)
+
+
+def plain(text: str, color: str = "text") -> Line:
+    return [(text, color)]
+
+
+def join_lines(left: Line, right: Line, width: int, gutter: int = 2) -> Line:
+    left_text = "".join(text for text, _ in left)
+    pad = max(gutter, width - len(left_text))
+    # Color runs stay on the left; padding is dim so columns line up.
+    return left + [(" " * pad, "dim")] + right
+
+
+def fit(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def paint_width(line: Line) -> int:
+    return sum(len(text) for text, _ in line)
+
+
+def clip_line(line: Line, width: int) -> Line:
+    if width <= 0:
+        return []
+    out: Line = []
+    used = 0
+    for text, color in line:
+        room = width - used
+        if room <= 0:
+            break
+        if len(text) > room:
+            text = text[:room]
+        out.append((text, color))
+        used += len(text)
+    return out
+
+
+def column_block(title: str, rows: list[tuple[str, str, str]], inner: int) -> list[Line]:
+    """rows of (label, value, value_color)."""
+    lines = [ln((title, "title"))]
+    for label, value, color in rows:
+        label_w = min(len(label), max(0, inner - 8))
+        gap = max(1, inner - label_w - len(value))
+        lines.append(
+            ln(
+                (label[:label_w], "dim"),
+                (" " * gap, "dim"),
+                (value, color),
+            )
+        )
+    return lines
+
+
+def build_screen(
+    turns: list[Turn],
+    inflight: Turn | None,
+    width: int,
+    height: int,
+    source: str,
+    paused: bool,
+    scroll: int,
+    status: str | None = None,
+    active: int = 0,
+) -> list[Line]:
+    width = max(40, width)
+    lines: list[Line] = []
+    last = turns[-1] if turns else None
+    model = ""
+    if last and last.model:
+        model = last.model
+    elif inflight and inflight.model:
+        model = inflight.model
+    if status is None:
+        status = "PAUSED" if paused else "LIVE"
+    status_color = "yellow" if status != "LIVE" else "green"
+    header_left = "LM Studio MTP"
+    header_right = f"{model}  " if model else ""
+    gap = max(1, width - len(header_left) - len(header_right) - len(status))
+    lines.append(
+        ln(
+            (header_left, "title"),
+            (" " * gap, "dim"),
+            (header_right, "cyan"),
+            (status, status_color),
+        )
+    )
+    meta = f"{source}   {len(turns)} turns"
+    if active:
+        meta += f"   {active} active"
+    elif inflight is not None and (inflight.model or inflight.prompt or inflight.cached is not None):
+        meta += "   in flight"
+    lines.append(plain(fit(meta, width), "dim"))
+    spot = analyze(turns)
+
+    acc_n, acc_d, acc_p = weighted_accept(turns)
+    wtok = token_weighted_tok_s(turns)
+    med_tok = median(_nums(turns, lambda t: t.tok_s))
+    med_ttft = median(_nums(turns, lambda t: t.ttft))
+    med_cycle = median(_nums(turns, lambda t: t.tok_cycle))
+    med_wall = median(_nums(turns, lambda t: t.wall_tok_s))
+
+    last_acc = fmt_pct(last.accept_pct) if last else "—"
+    if last and last.accept_n is not None:
+        last_acc = f"{last.accept_n}/{last.accept_d}  {fmt_pct(last.accept_pct)}"
+    last_tok = fmt_num(last.tok_s) if last else "—"
+    last_wall = fmt_num(last.wall_tok_s) if last else "—"
+    last_ttft = fmt_secs(last.ttft) if last else "—"
+    last_share = fmt_pct((last.ttft_share or 0) * 100, 0) if last and last.ttft_share is not None else "—"
+    hit_s = fmt_pct((last.cache_hit or 0) * 100, 2) if last and last.cache_hit is not None else "—"
+    suffix_s = fmt_tokens(last.suffix) if last else "—"
+
+    if width >= 108:
+        col_w = width // 3
+        decode_rows = [
+            ("last decode", f"{last_tok} tok/s", "cyan"),
+            ("weighted / median", f"{fmt_num(wtok)}  /  {fmt_num(med_tok)}", "text"),
+            ("last wall", f"{last_wall} tok/s", "text"),
+            ("median wall", f"{fmt_num(med_wall)} tok/s", "dim"),
+        ]
+        mtp_rows = [
+            ("last accept", last_acc, accept_color(last.accept_pct if last else None)),
+            ("session accept", f"{acc_n}/{acc_d}  {fmt_pct(acc_p)}", accept_color(acc_p)),
+            ("last tok/cycle", fmt_num(last.tok_cycle if last else None, 2), "text"),
+            ("median tok/cycle", fmt_num(med_cycle, 2), "dim"),
+        ]
+        pre_rows = [
+            ("last TTFT", last_ttft, ttft_color(last.ttft if last else None)),
+            ("median TTFT", fmt_secs(med_ttft), ttft_color(med_ttft)),
+            ("TTFT share of wall", last_share, "yellow" if last and (last.ttft_share or 0) >= 0.35 else "text"),
+            ("cache hit / new", f"{hit_s}  {suffix_s}", "text"),
+        ]
+        blocks = [
+            column_block("DECODE", decode_rows, col_w - 1),
+            column_block("MTP SUCCESS", mtp_rows, col_w - 1),
+            column_block("PREFILL", pre_rows, width - 2 * col_w),
+        ]
+        for row in range(5):
+            merged: Line = []
+            for index, block in enumerate(blocks):
+                piece = block[row] if row < len(block) else []
+                target = col_w if index < 2 else width - 2 * col_w
+                piece = clip_line(piece, target)
+                merged.extend(piece)
+                # pad to column boundary
+                missing = target - paint_width(piece)
+                if missing > 0 and index < 2:
+                    merged.append((" " * missing, "dim"))
+            lines.append(clip_line(merged, width))
+    else:
+        lines.append(
+            ln(
+                ("decode ", "dim"),
+                (f"{last_tok} tok/s", "cyan"),
+                ("   wall ", "dim"),
+                (f"{last_wall}", "text"),
+                ("   session ", "dim"),
+                (f"{fmt_num(wtok)}", "text"),
+            )
+        )
+        lines.append(
+            ln(
+                ("accept ", "dim"),
+                (last_acc, accept_color(last.accept_pct if last else None)),
+                ("   session ", "dim"),
+                (f"{fmt_pct(acc_p)}", accept_color(acc_p)),
+                ("   tok/cycle ", "dim"),
+                (fmt_num(last.tok_cycle if last else None, 2), "text"),
+            )
+        )
+        lines.append(
+            ln(
+                ("TTFT ", "dim"),
+                (last_ttft, ttft_color(last.ttft if last else None)),
+                ("  share ", "dim"),
+                (last_share, "text"),
+                ("  hit ", "dim"),
+                (hit_s, "text"),
+                ("  new ", "dim"),
+                (suffix_s, "text"),
+            )
+        )
+
+    # Depth bars — this is the MTP header, expanded.
+    depth_parts: Line = [("depth ", "dim")]
+    bar_w = 10 if width >= 100 else 6
+    for level in (1, 2, 3):
+        num, den, pct = depth_accept(turns, level)
+        label = f"d{level} "
+        if den:
+            value = f"{fmt_pct(pct, 0)} {num}/{den}"
+        else:
+            value = "—     "
+        depth_parts.append((label, "dim"))
+        depth_parts.append((ratio_bar(pct, bar_w) + " ", accept_color(pct)))
+        depth_parts.append((value + "  ", "text"))
+    lines.append(clip_line(depth_parts, width))
+
+    if last and last.backbone_ms is not None:
+        overhead = fmt_pct((last.mtp_overhead or 0) * 100, 1)
+        lines.append(
+            clip_line(
+                ln(
+                    ("timing ", "dim"),
+                    (f"backbone {fmt_ms(last.backbone_ms)}", "text"),
+                    ("  mtp ", "dim"),
+                    (f"{fmt_ms(last.mtp_ms)}", "cyan"),
+                    (f" ({overhead} of step)  ", "dim"),
+                    ("sample ", "dim"),
+                    (f"{fmt_ms(last.sample_ms)}  ", "text"),
+                    ("cache ", "dim"),
+                    (fmt_ms(last.cache_ms), "text"),
+                ),
+                width,
+            )
+        )
+    else:
+        lines.append(plain("timing —", "dim"))
+
+    note_source = last
+    lines.append(plain(fit(prefill_note(note_source) if note_source else "waiting for a completion", width), "text"))
+    lines.append(plain(fit(session_prefill_note(turns), width), "dim"))
+    lines.extend(sweet_lines(spot, width, compact=height < 32 or width < 78))
+
+    spark_w = max(8, min(56, width - 18))
+    acc_vals = [t.accept_pct for t in turns if t.accept_pct is not None]
+    tok_vals = [t.tok_s for t in turns if t.tok_s is not None]
+    ttft_vals = [t.ttft for t in turns if t.ttft is not None]
+    lines.append(
+        ln(("accept ", "dim"), (sparkline(acc_vals, spark_w) or "·", accept_color(acc_p)))
+    )
+    lines.append(ln(("tok/s  ", "dim"), (sparkline(tok_vals, spark_w) or "·", "cyan")))
+    lines.append(ln(("ttft   ", "dim"), (sparkline(ttft_vals, spark_w) or "·", "yellow")))
+
+    if inflight is not None and inflight.has_body and not inflight.closed:
+        lines.append(plain(fit("in flight  " + one_line(inflight), width), "yellow"))
+
+    # Detail strip for the latest closed turn: prefill mechanics.
+    if last:
+        copy = "—"
+        if last.copy_n is not None and last.copy_d:
+            copy = f"{last.copy_n}/{last.copy_d} ({fmt_pct(100.0 * last.copy_n / last.copy_d)})"
+        emits = "—"
+        if last.emits is not None:
+            emits = (
+                f"{last.emits} [init {last.emit_init} draft {last.emit_draft} "
+                f"bonus {last.emit_bonus} verify {last.emit_verify}]"
+            )
+        d0 = "—" if last.d0 is None else str(last.d0)
+        depth_bits = []
+        for level in sorted(last.depth):
+            num, den = last.depth[level]
+            depth_bits.append(f"d{level}={num}/{den}")
+        depth_s = " ".join(depth_bits) if depth_bits else "depth —"
+        lines.append(
+            clip_line(
+                ln(
+                    ("last ", "title"),
+                    (clock(last.ts) + "  ", "text"),
+                    (last.finish or "—", "cyan"),
+                    ("   prompt ", "dim"),
+                    (fmt_tokens(last.prompt), "text"),
+                    ("   out ", "dim"),
+                    (fmt_tokens(last.out_tokens), "text"),
+                    ("   cycles ", "dim"),
+                    (str(last.cycles if last.cycles is not None else "—"), "text"),
+                    ("   ", "dim"),
+                    (depth_s, "text"),
+                    ("   d0 ", "dim"),
+                    (d0, "text"),
+                ),
+                width,
+            )
+        )
+        lines.append(
+            clip_line(
+                ln(
+                    ("cache ", "dim"),
+                    (f"hit {fmt_tokens(last.cached)}", "text"),
+                    ("  new ", "dim"),
+                    (fmt_tokens(last.suffix), "text"),
+                    ("  lookup ", "dim"),
+                    (fmt_ms(last.lookup_ms), "text"),
+                    ("  restore ", "dim"),
+                    (fmt_ms(last.restore_ms), "text"),
+                    ("  ssd ", "dim"),
+                    (f"{fmt_num(last.ssd_mbs, 0)} MB/s", "text"),
+                    ("  copy ", "dim"),
+                    (copy, "text"),
+                ),
+                width,
+            )
+        )
+        lines.append(plain(fit("emits " + emits, width), "dim"))
+        factor_bits = [f"ses {last.sessions}"]
+        zone = row_zone(last, spot)
+        if zone:
+            factor_bits.append(zone)
+        if last.prompt and last.ctx_cap:
+            factor_bits.append(f"cap {last.prompt / last.ctx_cap:.0%} of {fmt_tokens(last.ctx_cap)}")
+        if last.throttled and last.per_token_kb:
+            factor_bits.append(
+                f"throttled {fmt_tokens(last.throttle_from)}→{fmt_tokens(last.throttle_to)} "
+                f"@ {last.per_token_kb:.0f} KB/tok"
+            )
+        elif last.per_token_kb:
+            factor_bits.append(f"KV {last.per_token_kb:.0f} KB/tok")
+        if last.pressure in ("soft", "hard"):
+            factor_bits.append(f"mem {last.pressure}")
+        if last.joined:
+            factor_bits.append("late-join")
+        if last.prefill_over >= 3:
+            factor_bits.append("prefill over mem cap")
+        factor_color = "yellow" if zone in ("decay", "cliff", "busy") or last.throttled or last.pressure == "hard" else "dim"
+        lines.append(plain(fit("factors  " + " · ".join(factor_bits), width), factor_color))
+
+    # Recent table. scroll=0 pins the newest row to the bottom.
+    reserved = len(lines) + 2  # table header + footer
+    room = max(1, height - reserved)
+    rows = list(turns)
+    max_scroll = max(0, len(rows) - room)
+    scroll = max(0, min(scroll, max_scroll))
+    end = len(rows) - scroll
+    start = max(0, end - room)
+    visible = rows[start:end]
+
+    show_wall = width >= 116
+    show_suffix = width >= 100
+    show_finish = width >= 92
+    header = f"{'TIME':<8} {'PROMPT':>7} {'SES':>3} {'OUT':>5} {'DECODE':>7} {'TTFT':>6} {'ACCEPT':>7} {'T/CYC':>6}"
+    if show_wall:
+        header += f" {'WALL':>6}"
+    if show_suffix:
+        header += f" {'NEW':>6} {'RESTORE':>7}"
+    if show_finish:
+        header += "  FINISH"
+    lines.append(plain(fit(header, width), "title"))
+    if not visible:
+        lines.append(plain("no completions parsed yet — waiting for the log", "dim"))
+    for turn in visible:
+        accept = fmt_pct(turn.accept_pct, 0)
+        row = (
+            f"{clock(turn.ts):<8} {fmt_tokens(turn.prompt):>7} {turn.sessions:>3} "
+            f"{fmt_tokens(turn.out_tokens):>5} {fmt_num(turn.tok_s):>7} "
+            f"{fmt_secs(turn.ttft):>6} {accept:>7} {fmt_num(turn.tok_cycle, 2):>6}"
+        )
+        if show_wall:
+            row += f" {fmt_num(turn.wall_tok_s):>6}"
+        if show_suffix:
+            row += f" {fmt_tokens(turn.suffix):>6} {fmt_ms(turn.restore_ms):>7}"
+        if show_finish:
+            row += "  " + (turn.finish or "—")
+        zone = row_zone(turn, spot)
+        color = ZONE_COLOR.get(zone, "text") if zone and zone != "sweet" else "text"
+        if turn is last and scroll == 0:
+            color = "cyan"
+        lines.append(plain(fit(row, width), color))
+
+    footer = (
+        "q quit   p pause   c clear   j/k scroll   g/G top/end    "
+        "SES is live parallel sessions; NEW/TTFT is uncached prefill; sweet spot is solo context"
+    )
+    lines.append(plain(fit(footer, width), "dim"))
+    return lines
+
+
+# Bright foregrounds. macOS Terminal's dim/faint attribute and the dark
+# ANSI colors (32/33/36) sit too close to the default background. The
+# headline is bold white and the per-turn rows are plain white; stats
+# use the same white, with bright hues for accept / TTFT / sparklines.
+ANSI = {
+    "text": "",
+    "dim": "\033[97m",
+    "title": "\033[1;97m",
+    "green": "\033[1;92m",
+    "yellow": "\033[1;93m",
+    "red": "\033[1;91m",
+    "cyan": "\033[1;96m",
+    "reset": "\033[0m",
+}
+
+
+def lines_to_ansi(lines: list[Line], color: bool) -> str:
+    out = []
+    for line in lines:
+        if not line:
+            out.append("")
+            continue
+        parts = []
+        for text, name in line:
+            if color and name in ANSI and ANSI[name]:
+                parts.append(f"{ANSI[name]}{text}{ANSI['reset']}")
+            else:
+                parts.append(text)
+        out.append("".join(parts))
+    return "\n".join(out)
+
+
+def lines_to_plain(lines: list[Line]) -> str:
+    return "\n".join("".join(text for text, _ in line) for line in lines)
+
+
+def seed(root: Path, assembler: Assembler, follower: LogFollower, seed_files: int) -> int:
+    files = discover_logs(root)
+    if not files:
+        return 0
+    chosen = files[-seed_files:] if seed_files > 0 else files[-1:]
+    before = assembler.emitted
+    for path in chosen[:-1]:
+        follower.read_file(path, assembler)
+    follower.follow_from_start(chosen[-1], assembler)
+    return assembler.emitted - before
+
+
+def run_once(root: Path, assembler: Assembler, seed_files: int, rows: int, color: bool) -> int:
+    follower = LogFollower(root)
+    found = seed(root, assembler, follower, seed_files)
+    follower.close()
+    if not discover_logs(root):
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    source = follower.path.name if follower.path else str(root)
+    screen = build_screen(
+        list(assembler.turns),
+        assembler.cur,
+        120,
+        40 + rows,
+        source,
+        False,
+        0,
+        status="SNAPSHOT",
+        active=assembler.active_sessions(),
+    )
+    print(lines_to_ansi(screen, color))
+    print(f"\nparsed {found} completions from {source} (seed {seed_files} files)", file=sys.stderr)
+    return 0
+
+
+def run_plain(root: Path, assembler: Assembler, seed_files: int) -> int:
+    follower = LogFollower(root)
+    if not discover_logs(root):
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    seed(root, assembler, follower, seed_files)
+    print(
+        f"# following {follower.path}  ({len(assembler.turns)} loaded, showing new turns)",
+        flush=True,
+    )
+    seen = assembler.emitted
+    try:
+        while True:
+            follower.poll(assembler)
+            fresh_n = assembler.emitted - seen
+            if fresh_n > 0:
+                fresh = list(assembler.turns)
+                annotate_sessions(fresh)
+                if fresh_n < len(fresh):
+                    fresh = fresh[-fresh_n:]
+                for turn in fresh:
+                    print(one_line(turn), flush=True)
+                seen = assembler.emitted
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print()
+        return 0
+    finally:
+        follower.close()
+
+
+def run_curses(root: Path, assembler: Assembler, seed_files: int) -> int:
+    follower = LogFollower(root)
+    files = discover_logs(root)
+    if not files:
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    print(f"reading last {min(seed_files, len(files))} log file(s)…", file=sys.stderr)
+    seed(root, assembler, follower, seed_files)
+
+    def _main(stdscr) -> int:
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            # Color 8 is bright black. With A_DIM, macOS Terminal draws the
+            # rolling stats as gray on the default background. Headline and
+            # table rows stay white. Use bright white for labels and the
+            # bright palette (9–15) for status colors. Bold keeps thin
+            # sparklines and bars readable.
+            bright = curses.COLORS >= 16
+            pairs = {
+                "text": 1,
+                "dim": 2,
+                "title": 3,
+                "green": 4,
+                "yellow": 5,
+                "red": 6,
+                "cyan": 7,
+            }
+            curses.init_pair(1, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(2, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(3, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(4, 10 if bright else curses.COLOR_GREEN, -1)
+            curses.init_pair(5, 11 if bright else curses.COLOR_YELLOW, -1)
+            curses.init_pair(6, 9 if bright else curses.COLOR_RED, -1)
+            curses.init_pair(7, 14 if bright else curses.COLOR_CYAN, -1)
+            bold = curses.A_BOLD
+            attrs = {
+                "text": curses.color_pair(pairs["text"]) | bold,
+                "dim": curses.color_pair(pairs["dim"]) | bold,
+                "title": curses.color_pair(pairs["title"]) | bold,
+                "green": curses.color_pair(pairs["green"]) | bold,
+                "yellow": curses.color_pair(pairs["yellow"]) | bold,
+                "red": curses.color_pair(pairs["red"]) | bold,
+                "cyan": curses.color_pair(pairs["cyan"]) | bold,
+            }
+        else:
+            attrs = {name: curses.A_BOLD for name in ("text", "dim", "title", "green", "yellow", "red", "cyan")}
+
+        paused = False
+        scroll = 0
+        stick = True
+        last_draw = 0.0
+        while True:
+            if not paused:
+                follower.poll(assembler)
+            now = time.monotonic()
+            if now - last_draw > 0.15:
+                height, width = stdscr.getmaxyx()
+                source = follower.path.name if follower.path else str(root)
+                screen = build_screen(
+                    list(assembler.turns),
+                    assembler.cur,
+                    width,
+                    height,
+                    source,
+                    paused,
+                    0 if stick else scroll,
+                    active=assembler.active_sessions(),
+                )
+                stdscr.erase()
+                limit = max(0, width - 1)
+                for y, line in enumerate(screen):
+                    if y >= height:
+                        break
+                    line = clip_line(line, limit)
+                    col = 0
+                    for text, name in line:
+                        if col >= limit:
+                            break
+                        text = text[: limit - col]
+                        try:
+                            stdscr.addstr(y, col, text, attrs.get(name, 0))
+                        except curses.error:
+                            break
+                        col += len(text)
+                stdscr.refresh()
+                last_draw = now
+            try:
+                key = stdscr.getch()
+            except curses.error:
+                key = -1
+            if key in (ord("q"), ord("Q"), 27):
+                return 0
+            if key != -1:
+                last_draw = 0.0
+            if key in (ord("p"), ord("P")):
+                paused = not paused
+            elif key in (ord("c"), ord("C")):
+                assembler.turns.clear()
+                scroll = 0
+                stick = True
+            elif key in (ord("j"), curses.KEY_DOWN):
+                stick = False
+                scroll = max(0, scroll - 1)
+                if scroll == 0:
+                    stick = True
+            elif key in (ord("k"), curses.KEY_UP):
+                stick = False
+                scroll += 1
+            elif key in (ord("g"), curses.KEY_HOME):
+                stick = False
+                scroll = 10**9
+            elif key in (ord("G"), curses.KEY_END):
+                stick = True
+                scroll = 0
+            elif key == curses.KEY_RESIZE:
+                last_draw = 0.0
+            else:
+                time.sleep(0.05)
+        return 0
+
+    try:
+        return curses.wrapper(_main)
+    finally:
+        follower.close()
+
+
+def self_test() -> int:
+    sample = "\n".join(
+        [
+            "[2026-12-14 16:47:46][INFO][qwen4-35b-a3b-oq4e-mtp] Running chat completion on conversation with 328 messages.",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.scheduler:SSD prefetch for abc done: 32/32 blocks, 2.74 GB in 0.2s (18196 MB/s)",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.scheduler:Prefix cache restore for abc: source=paged cached=110800 suffix=154 blocks=32 lookup=4.292ms reconstruct=145.963ms promote=True",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.scheduler:Reserved prefill capacity for 110954 tokens across 10 caches (+0.23GB)",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:MTP path activated for uid=42 (model has mtp_forward, batch=1, primed=0)",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:MTP[42] finish=stop tokens=548 cycles=45 tok/cycle=12.18 accept=7/9 (77.8%) depth[d1=4/5,d2=2/3,d3=1/1] d0=2 copy=494/522 in 38 emits[init=2,draft=501,bonus=40,verify=5] timing[backbone=3602.0ms mtp=32.6ms sample=1.0ms cache=10.6ms]",
+            "[2026-12-14 16:47:46][DEBUG] INFO:omlx.server:Chat completion: model=lmstudio-deadbeef, 547 tokens in 4.44s (144.9 tok/s), prompt: 110954, finish_reason=tool_calls, max_tokens=32768, request_max_tokens=None, stream_model_ttft=0.67s, stream_visible_ttft=0.67s",
+        ]
+    )
+    asm = Assembler()
+    for line in sample.splitlines():
+        asm.feed(line)
+    assert len(asm.turns) == 1, len(asm.turns)
+    turn = asm.turns[0]
+    assert turn.model == "qwen4-35b-a3b-oq4e-mtp", turn.model
+    assert turn.accept_n == 7 and turn.accept_d == 9
+    assert abs(turn.accept_pct - 77.777) < 0.1
+    assert turn.depth[1] == (4, 5) and turn.depth[3] == (1, 1)
+    assert turn.tok_s == 144.9
+    assert turn.out_tokens == 547 and turn.prompt == 110954
+    assert abs(turn.wall_tok_s - (547 / 4.44)) < 0.01
+    # Logged tok/s matches tokens / (elapsed - ttft).
+    assert abs(turn.out_tokens / (turn.elapsed - turn.ttft) - 144.9) < 0.5
+    assert turn.suffix == 154 and turn.cached == 110800
+    assert turn.restore_ms == 145.963
+    assert turn.ssd_mbs == 18196
+    assert turn.finish == "tool_calls"
+    assert turn.messages == 328
+    assert "cache hit" in prefill_note(turn)
+    num, den, pct = weighted_accept([turn])
+    assert (num, den) == (7, 9) and pct is not None
+    assert turn.batch == 1
+    _test_parallel_and_sweet_spot()
+    print("self-test ok")
+    print(one_line(turn))
+    return 0
+
+
+def _mtp(ts: str, uid: int, finish: str, tokens: int, cycles: int, an: int, ad: int) -> str:
+    tpc = tokens / cycles
+    return (
+        f"[{ts}][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:"
+        f"MTP[{uid}] finish={finish} tokens={tokens} cycles={cycles} tok/cycle={tpc:.2f} "
+        f"accept={an}/{ad} ({100.0 * an / ad:.1f}%) depth[d1=1/2,d2=0/1,d3=0/0] d0=1 "
+        f"copy=1/2 in 1 emits[init=1,draft=2,bonus=0,verify=0] "
+        f"timing[backbone=10.0ms mtp=1.0ms sample=0.1ms cache=0.1ms]"
+    )
+
+
+def _chat(ts: str, tokens: int, elapsed: float, tok_s: float, prompt: int, ttft: float) -> str:
+    return (
+        f"[{ts}][DEBUG] INFO:omlx.server:Chat completion: model=lmstudio-deadbeef, "
+        f"{tokens} tokens in {elapsed:.2f}s ({tok_s:.1f} tok/s), prompt: {prompt}, "
+        f"finish_reason=stop, max_tokens=32768, request_max_tokens=131072, "
+        f"stream_model_ttft={ttft:.2f}s, stream_visible_ttft={ttft:.2f}s"
+    )
+
+
+def _test_parallel_and_sweet_spot() -> None:
+    lines = [
+        "[2026-12-17 12:00:00][INFO][demo] Running chat completion on conversation with 4 messages.",
+        "[2026-12-17 12:00:00][DEBUG] INFO:omlx.scheduler:Prefix cache restore for aaaa: "
+        "source=paged cached=1000 suffix=100 blocks=1 lookup=1.0ms reconstruct=5.0ms promote=True",
+        "[2026-12-17 12:00:00][DEBUG] INFO:omlx.scheduler:Prefill throttled for aaaa: "
+        "chunk 8166 -> 6240 (usage 36.36GB vs sizing target 40.33GB, dynamic ceiling 43.84GB, "
+        "per_token=640.0KB, floor=32). Prefill runs slower until usage drops.",
+        "[2026-12-17 12:00:01][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:"
+        "MTP path activated for uid=1 (model has mtp_forward, batch=1, primed=100)",
+        "[2026-12-17 12:00:02][INFO][demo] Running chat completion on conversation with 2 messages.",
+        "[2026-12-17 12:00:02][DEBUG] INFO:omlx.scheduler:Prefix cache restore for bbbb: "
+        "source=paged cached=5000 suffix=50 blocks=1 lookup=1.0ms reconstruct=4.0ms promote=True",
+        "[2026-12-17 12:00:02][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:"
+        "MTP path activated for uid=2 (model has mtp_forward, batch=1, primed=50)",
+        "[2026-12-17 12:00:03][DEBUG] INFO:omlx.patches.mlx_lm_mtp.batch_generator:"
+        "Lightning MTP batch activated for 2 sequences",
+        "[2026-12-17 12:00:03][DEBUG] INFO:omlx.process_memory_enforcer:"
+        "Memory pressure level: ok -> hard (current=43.0GB, soft=40.0GB, hard=42.0GB, ceiling=44.0GB)",
+        _mtp("2026-12-17 12:00:07", 1, "late-join-handoff", 100, 40, 10, 20),
+        _mtp("2026-12-17 12:00:09", 1, "stop", 50, 25, 5, 10),
+        _chat("2026-12-17 12:00:08", 80, 6.0, 70.0, 5050, 0.40),
+        _chat("2026-12-17 12:00:10", 140, 10.0, 90.0, 1100, 1.00),
+    ]
+    asm = Assembler()
+    for line in lines:
+        asm.feed(line)
+    assert len(asm.turns) == 2, [(t.prompt, t.messages, t.request_id) for t in asm.turns]
+    by_prompt = {turn.prompt: turn for turn in asm.turns}
+    first = by_prompt[1100]
+    second = by_prompt[5050]
+    assert first.accept_n == 15 and first.accept_d == 30, (first.accept_n, first.accept_d)
+    assert abs((first.tok_cycle or 0) - (150 / 65)) < 0.05, first.tok_cycle
+    assert first.joined
+    assert first.throttled and first.per_token_kb == 640.0
+    assert first.messages == 4, first.messages
+    assert second.messages == 2, second.messages
+    assert first.pressure == "hard"
+    spot = analyze(list(asm.turns))
+    assert first.sessions >= 2 and second.sessions >= 2
+    assert spot.parallel and spot.parallel[0].sessions >= 2
+
+    def solo(prompt: int, tok_s: float, accept: int, tpc: float, suffix: int, ttft: float) -> Turn:
+        return Turn(
+            prompt=prompt,
+            tok_s=tok_s,
+            accept_n=accept,
+            accept_d=100,
+            tok_cycle=tpc,
+            suffix=suffix,
+            ttft=ttft,
+            out_tokens=400,
+            elapsed=8.0,
+            ctx_cap=131_072,
+        )
+
+    curve: list[Turn] = []
+    for _ in range(4):
+        curve.append(solo(20_000, 130.0, 95, 4.5, 2000, 0.80))
+        curve.append(solo(50_000, 100.0, 88, 3.2, 2000, 0.90))
+        curve.append(solo(80_000, 90.0, 78, 2.4, 2000, 1.20))
+    for _ in range(3):
+        curve.append(solo(160_000, 80.0, 74, 2.3, 400, 2.00))
+    curve.append(
+        Turn(
+            prompt=50_000,
+            tok_s=60.0,
+            accept_n=70,
+            accept_d=100,
+            tok_cycle=2.1,
+            suffix=1500,
+            ttft=1.0,
+            out_tokens=400,
+            lightning=2,
+            ctx_cap=131_072,
+        )
+    )
+    curve.append(
+        Turn(
+            prompt=193_000,
+            tok_s=104.5,
+            accept_n=80,
+            accept_d=100,
+            tok_cycle=11.73,
+            suffix=500,
+            ttft=1.0,
+            out_tokens=200,
+            ctx_cap=131_072,
+        )
+    )
+    long = Turn(
+        prompt=20_000, tok_s=50, out_tokens=100, accept_n=1, accept_d=2,
+        tok_cycle=2, elapsed=200, end_epoch=500, suffix=10, ttft=1,
+    )
+    shorts = [
+        Turn(
+            prompt=20_000, tok_s=100, out_tokens=10, accept_n=1, accept_d=2,
+            tok_cycle=2, elapsed=10, end_epoch=320 + i * 40, suffix=10, ttft=1,
+        )
+        for i in range(5)
+    ]
+    annotate_sessions([long, *shorts])
+    assert long.sessions == 2, long.sessions
+    assert all(item.sessions == 2 for item in shorts), [item.sessions for item in shorts]
+
+    spot = analyze(curve)
+    zones = {bucket.label: bucket.zone for bucket in spot.solo}
+    assert zones["<40k"] == "sweet", zones
+    assert zones["40–70k"] == "decay", zones
+    assert zones["150k+"] == "cliff", zones
+    assert spot.outliers == 1, spot.outliers
+    assert any("sessions" in dial.text for dial in spot.dials), [dial.text for dial in spot.dials]
+    assert "solo" in spot.target and "<40k" in spot.target, spot.target
+    tall = next(bucket for bucket in spot.solo if bucket.label == "150k+")
+    assert tall.decode is not None and tall.decode < 90, tall.decode
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="lmstudio-dash",
+        description=(
+            "Terminal dashboard for LM Studio MTP success rate, decode tok/s, "
+            "and prefill / TTFT. Follows the newest file in the server log directory."
+        ),
+        epilog=(
+            "decode tok/s is the number in the log (output tokens / time after TTFT). "
+            "wall tok/s divides the same tokens by the full request, so a large gap "
+            "means prefill or time-to-first-token is most of the wait. "
+            "MTP accept is drafted tokens kept; d1/d2/d3 are that rate at each depth. "
+            "The sweet-spot panel buckets solo prompts and separates turns that "
+            "shared the engine with another session. Prefill rate is new tokens / TTFT."
+        ),
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=LOG_DIR_DEFAULT,
+        help=f"server log root (default: {LOG_DIR_DEFAULT})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=12,
+        help="how many recent log files to load before following (default: 12)",
+    )
+    parser.add_argument("--keep", type=int, default=300, help="turns retained in memory")
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--rows", type=int, default=15, help="table rows in --once output")
+    parser.add_argument("--plain", action="store_true", help="print one line per new completion")
+    parser.add_argument("--self-test", action="store_true", help="parse a built-in sample and exit")
+    parser.add_argument("--no-color", action="store_true", help="disable ANSI color for --once")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.self_test:
+        return self_test()
+    root = args.log_dir.expanduser()
+    if not root.is_dir():
+        print(f"log directory does not exist: {root}", file=sys.stderr)
+        return 1
+    assembler = Assembler(keep=max(10, args.keep))
+    if args.once:
+        color = sys.stdout.isatty() and not args.no_color
+        return run_once(root, assembler, max(1, args.seed), max(1, args.rows), color)
+    if args.plain or not sys.stdout.isatty():
+        if not sys.stdout.isatty() and not args.plain and not args.once:
+            print("# stdout is not a terminal; following in plain mode (use a tty for the dashboard)", flush=True)
+        return run_plain(root, assembler, max(1, args.seed))
+    return run_curses(root, assembler, max(1, args.seed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

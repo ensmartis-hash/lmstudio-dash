@@ -58,6 +58,35 @@ Dials are ranked by how much they move decode. The largest is highlighted. Throt
 
 On a short terminal the sweet-spot table folds down to the headline and the top dials.
 
+### Hit matrix
+
+Under the sweet spot, MTP accept is drawn as a block grid.
+
+Rows are peak parallel sessions: `1`, `2`, `3`, `4+`.
+
+The left grid uses the same context buckets as the sweet spot. On a terminal 110 columns or wider, a second grid sits beside it: how full the context cap is.
+
+`<50%` · `50–75` · `75–90` · `90–100` · `>cap`
+
+`>cap` is a prompt larger than `request_max_tokens`.
+
+Under the grids, draft depth `d1` through `d6` is drawn twice: once for solo generations and once for shared ones. The cascade shows whether the speculative hit holds as the draft looks further ahead, and how a shared batch compares with a solo one.
+
+| Glyph | Accept |
+| --- | --- |
+| `██` | 88% and above |
+| `▓▓` | 75% and above |
+| `▒▒` | 60% and above |
+| `░░` | 45% and above |
+| `▁▁` | below 45% |
+| `··` | no sample in that cell |
+
+A single block, such as `█·`, is one turn. Two blocks are two or more turns, so the cell is past a one-off.
+
+Yellow lines under the grid name the steepest slide the window actually contains: accept against context, accept against session count, and accept against draft depth. A slide is shown when both ends have at least two turns and accept falls by 8 points or more. The long-context tok/cycle outliers held out of the sweet spot are held out of the matrix too.
+
+A short terminal shows the sessions × context grid. The cap-fill grid and the depth cascade join it once there is room.
+
 ### Recent turns
 
 The table lists each completion:

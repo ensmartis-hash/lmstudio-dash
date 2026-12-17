@@ -11,6 +11,9 @@ Reads ~/.lmstudio/server-logs and surfaces, per chat completion:
 - sweet spot: context-size buckets for decode, accept, tok/cycle, and
   new-tokens/TTFT, plus the dials that move those numbers — parallel
   sessions, the context cap, and prefill throttle / KV pressure
+- hit matrix: MTP accept as a block grid of parallel sessions against
+  context size and against how full the context window is, plus a
+  depth cascade (d1–d6) for solo and shared generations
 
 The MTP summary line looks like:
 
@@ -1579,6 +1582,305 @@ def sweet_lines(spot: SweetSpot, width: int, compact: bool) -> list[Line]:
     return lines
 
 
+# MTP accept, drawn. Rows are peak parallel sessions. Columns are prompt
+# size, or how full request_max_tokens is. A half block is one turn.
+SESSION_ROWS = ("1", "2", "3", "4+")
+FILL_LABELS = ("<50%", "50–75", "75–90", "90–100", ">cap")
+
+
+@dataclass
+class HitCell:
+    turns: int = 0
+    num: int = 0
+    den: int = 0
+
+    def add_accept(self, turn: Turn) -> None:
+        if not turn.accept_d:
+            return
+        self.turns += 1
+        self.num += turn.accept_n or 0
+        self.den += turn.accept_d
+
+    def add_pair(self, num: int, den: int) -> None:
+        if den <= 0:
+            return
+        self.turns += 1
+        self.num += num
+        self.den += den
+
+    @property
+    def pct(self) -> float | None:
+        if not self.den:
+            return None
+        return 100.0 * self.num / self.den
+
+
+def _session_row(sessions: int) -> str:
+    if sessions <= 1:
+        return "1"
+    if sessions >= 4:
+        return "4+"
+    return str(sessions)
+
+
+def _fill_label(prompt: int | None, cap: int | None) -> str | None:
+    if not prompt or not cap:
+        return None
+    ratio = prompt / cap
+    if ratio < 0.50:
+        return "<50%"
+    if ratio < 0.75:
+        return "50–75"
+    if ratio < 0.90:
+        return "75–90"
+    if ratio <= 1.0:
+        return "90–100"
+    return ">cap"
+
+
+def _hit_glyph(pct: float | None, n: int) -> tuple[str, str]:
+    if pct is None or n <= 0:
+        return "··", "dim"
+    if pct >= 88:
+        glyph, color = "██", "green"
+    elif pct >= 75:
+        glyph, color = "▓▓", "green"
+    elif pct >= 60:
+        glyph, color = "▒▒", "yellow"
+    elif pct >= 45:
+        glyph, color = "░░", "yellow"
+    else:
+        glyph, color = "▁▁", "red"
+    if n == 1:
+        glyph = glyph[0] + "·"
+    return glyph, color
+
+
+def _hit_grids(
+    turns: list[Turn],
+) -> tuple[
+    dict[tuple[str, str], HitCell],
+    dict[tuple[str, str], HitCell],
+    dict[int, HitCell],
+    dict[int, HitCell],
+]:
+    annotate_sessions(turns)
+    held = _outlier_ids(turns)
+    context: dict[tuple[str, str], HitCell] = {}
+    fill: dict[tuple[str, str], HitCell] = {}
+    solo_depth: dict[int, HitCell] = {}
+    share_depth: dict[int, HitCell] = {}
+    for turn in turns:
+        if id(turn) in held or turn.prompt is None:
+            continue
+        row = _session_row(turn.sessions)
+        if turn.accept_d:
+            found = _bucket_of(turn.prompt)
+            if found:
+                context.setdefault((row, found[2]), HitCell()).add_accept(turn)
+            label = _fill_label(turn.prompt, turn.ctx_cap)
+            if label:
+                fill.setdefault((row, label), HitCell()).add_accept(turn)
+        depth_cells = solo_depth if turn.sessions <= 1 else share_depth
+        for level, pair in turn.depth.items():
+            depth_cells.setdefault(level, HitCell()).add_pair(pair[0], pair[1])
+    return context, fill, solo_depth, share_depth
+
+
+def _grids_have_hits(*grids: dict) -> bool:
+    for grid in grids:
+        for cell in grid.values():
+            if cell.den:
+                return True
+    return False
+
+
+def _center(text: str, color: str, width: int) -> Line:
+    if len(text) > width:
+        text = text[:width]
+    pad = width - len(text)
+    left = pad // 2
+    right = pad - left
+    parts: Line = []
+    if left:
+        parts.append((" " * left, "dim"))
+    parts.append((text, color))
+    if right:
+        parts.append((" " * right, "dim"))
+    return parts
+
+
+def _matrix_block(
+    title: str,
+    rows: tuple[str, ...],
+    cols: tuple[str, ...],
+    cells: dict[tuple[str, str], HitCell],
+    col_w: int,
+) -> list[Line]:
+    label_w = max(3, *(len(row) for row in rows))
+    lines: list[Line] = [plain(title, "cyan")]
+    head: Line = [(f"{'ses':<{label_w}}", "dim"), (" ", "dim")]
+    for col in cols:
+        head.extend(_center(col, "dim", col_w))
+        head.append((" ", "dim"))
+    lines.append(head)
+    for row in rows:
+        line: Line = [(f"{row:<{label_w}}", "dim"), (" ", "dim")]
+        for col in cols:
+            cell = cells.get((row, col))
+            if cell is None or cell.pct is None:
+                glyph, color = "··", "dim"
+            else:
+                glyph, color = _hit_glyph(cell.pct, cell.turns)
+            line.extend(_center(glyph, color, col_w))
+            line.append((" ", "dim"))
+        lines.append(line)
+    return lines
+
+
+def _zip_blocks(left: list[Line], right: list[Line], width: int, split: int) -> list[Line]:
+    rows = max(len(left), len(right))
+    blank: Line = [("", "dim")]
+    out: list[Line] = []
+    for index in range(rows):
+        left_line = left[index] if index < len(left) else blank
+        right_line = right[index] if index < len(right) else blank
+        out.append(clip_line(join_lines(left_line, right_line, split), width))
+    return out
+
+
+def _depth_lines(solo: dict[int, HitCell], share: dict[int, HitCell], width: int) -> list[Line]:
+    levels = (1, 2, 3, 4, 5, 6)
+    col_w = 4
+    lines: list[Line] = [
+        ln(("draft depth  ", "cyan"), ("hit rate as the guess looks further ahead", "dim"))
+    ]
+    head: Line = [(" " * 6, "dim")]
+    for level in levels:
+        head.extend(_center(f"d{level}", "dim", col_w))
+        head.append((" ", "dim"))
+    lines.append(head)
+    for label, bucket in (("solo", solo), ("share", share)):
+        line: Line = [(f"{label:<6}", "dim")]
+        for level in levels:
+            cell = bucket.get(level)
+            if cell is None or cell.pct is None:
+                glyph, color = "··", "dim"
+            else:
+                glyph, color = _hit_glyph(cell.pct, cell.turns)
+            line.extend(_center(glyph, color, col_w))
+            line.append((" ", "dim"))
+        lines.append(clip_line(line, width))
+    lines[0] = clip_line(lines[0], width)
+    lines[1] = clip_line(lines[1], width)
+    return lines
+
+
+def _ordered_drop(
+    pairs: list[tuple[str, HitCell]],
+) -> tuple[float, str, float, str, float] | None:
+    """First and last sampled columns, when accept falls by 8 points or more."""
+    usable = [(label, cell) for label, cell in pairs if cell.turns >= 2 and cell.pct is not None]
+    if len(usable) < 2:
+        return None
+    left_label, left = usable[0]
+    right_label, right = usable[-1]
+    drop = (left.pct or 0) - (right.pct or 0)
+    if drop < 8:
+        return None
+    return drop, left_label, left.pct or 0, right_label, right.pct or 0
+
+
+def _matrix_notes(
+    context: dict[tuple[str, str], HitCell],
+    solo_depth: dict[int, HitCell],
+    share_depth: dict[int, HitCell],
+) -> list[str]:
+    cols = tuple(label for _lo, _hi, label in CONTEXT_BUCKETS)
+    bits: list[str] = []
+    best_context: tuple[float, str] | None = None
+    for row in SESSION_ROWS:
+        found = _ordered_drop([(col, context[(row, col)]) for col in cols if (row, col) in context])
+        if found is None:
+            continue
+        drop, left_label, left_pct, right_label, right_pct = found
+        text = (
+            f"accept slides with context: {row} ses {left_label} {left_pct:.0f}% → "
+            f"{right_label} {right_pct:.0f}%"
+        )
+        if best_context is None or drop > best_context[0]:
+            best_context = (drop, text)
+    if best_context:
+        bits.append(best_context[1])
+
+    best_sessions: tuple[float, str] | None = None
+    for col in cols:
+        found = _ordered_drop([(row, context[(row, col)]) for row in SESSION_ROWS if (row, col) in context])
+        if found is None:
+            continue
+        drop, left_label, left_pct, right_label, right_pct = found
+        text = (
+            f"accept slides with sessions: {col} {left_label}→{right_label} "
+            f"{left_pct:.0f}%→{right_pct:.0f}%"
+        )
+        if best_sessions is None or drop > best_sessions[0]:
+            best_sessions = (drop, text)
+    if best_sessions:
+        bits.append(best_sessions[1])
+
+    for label, bucket in (("solo", solo_depth), ("share", share_depth)):
+        pairs = [(f"d{level}", bucket[level]) for level in range(1, 7) if level in bucket]
+        found = _ordered_drop(pairs)
+        if found is None:
+            continue
+        _drop, left_label, left_pct, right_label, right_pct = found
+        bits.append(f"draft depth {label} {left_label} {left_pct:.0f}% → {right_label} {right_pct:.0f}%")
+        break
+    return bits
+
+
+def _hit_legend() -> Line:
+    parts: Line = [("hit  ", "dim")]
+    steps = (
+        ("██", "green", "≥88"),
+        ("▓▓", "green", "≥75"),
+        ("▒▒", "yellow", "≥60"),
+        ("░░", "yellow", "≥45"),
+        ("▁▁", "red", "below"),
+        ("··", "dim", "none"),
+    )
+    for glyph, color, label in steps:
+        parts.append((glyph, color))
+        parts.append((f" {label}  ", "dim"))
+    parts.append(("one block is a single turn", "dim"))
+    return parts
+
+
+def matrix_lines(turns: list[Turn], width: int, compact: bool) -> list[Line]:
+    context, fill, solo_depth, share_depth = _hit_grids(turns)
+    if not _grids_have_hits(context, fill, solo_depth, share_depth):
+        return [plain("hit matrix  waiting for MTP accept on a finished turn", "dim")]
+    cols = tuple(label for _lo, _hi, label in CONTEXT_BUCKETS)
+    context_block = _matrix_block("sessions × context", SESSION_ROWS, cols, context, 8)
+    lines: list[Line] = [ln(("HIT MATRIX  ", "title"), ("MTP accept", "cyan"))]
+    show_depth = not compact and width >= 78
+    if compact or width < 78:
+        lines.extend(clip_line(line, width) for line in context_block)
+    elif width >= 110:
+        fill_block = _matrix_block("sessions × cap fill", SESSION_ROWS, FILL_LABELS, fill, 7)
+        lines.extend(_zip_blocks(context_block, fill_block, width, 51))
+    else:
+        lines.extend(clip_line(line, width) for line in context_block)
+    if show_depth:
+        lines.extend(_depth_lines(solo_depth, share_depth, width))
+    for note in _matrix_notes(context, solo_depth, share_depth):
+        if note.startswith("draft depth") and not show_depth:
+            continue
+        lines.append(plain(fit(note, width), "yellow"))
+    lines.append(clip_line(_hit_legend(), width))
+    return lines
+
+
 def one_line(turn: Turn) -> str:
     accept = "—"
     if turn.accept_n is not None and turn.accept_d is not None:
@@ -1842,7 +2144,9 @@ def build_screen(
     note_source = last
     lines.append(plain(fit(prefill_note(note_source) if note_source else "waiting for a completion", width), "text"))
     lines.append(plain(fit(session_prefill_note(turns), width), "dim"))
-    lines.extend(sweet_lines(spot, width, compact=height < 32 or width < 78))
+    compact = height < 32 or width < 78
+    lines.extend(sweet_lines(spot, width, compact=compact))
+    lines.extend(matrix_lines(turns, width, compact=compact))
 
     spark_w = max(8, min(56, width - 18))
     acc_vals = [t.accept_pct for t in turns if t.accept_pct is not None]
@@ -1980,7 +2284,8 @@ def build_screen(
 
     footer = (
         "q quit   p pause   c clear   j/k scroll   g/G top/end    "
-        "SES is live parallel sessions; NEW/TTFT is uncached prefill; sweet spot is solo context"
+        "SES is live parallel sessions; NEW/TTFT is uncached prefill; "
+        "sweet spot is solo context; hit matrix is MTP accept"
     )
     lines.append(plain(fit(footer, width), "dim"))
     return lines
@@ -2255,6 +2560,9 @@ def self_test() -> int:
     assert (num, den) == (7, 9) and pct is not None
     assert turn.batch == 1
     _test_parallel_and_sweet_spot()
+    _test_hit_matrix()
+    screen = build_screen([turn], None, 120, 50, "fixture", False, 0)
+    assert any("HIT MATRIX" in text for line in screen for text, _color in line)
     print("self-test ok")
     print(one_line(turn))
     return 0
@@ -2397,6 +2705,67 @@ def _test_parallel_and_sweet_spot() -> None:
     assert tall.decode is not None and tall.decode < 90, tall.decode
 
 
+def _test_hit_matrix() -> None:
+    def make(**kwargs: object) -> Turn:
+        base: dict[str, object] = dict(
+            tok_s=100.0, out_tokens=100, tok_cycle=3.0, elapsed=2.0, ctx_cap=100_000,
+        )
+        base.update(kwargs)
+        return Turn(**base)  # type: ignore[arg-type]
+
+    turns: list[Turn] = []
+    for index in range(3):
+        turns.append(make(
+            prompt=10_000, accept_n=95, accept_d=100, end_epoch=1000 + index * 10,
+            depth={1: (19, 20), 2: (14, 20), 3: (10, 20), 4: (6, 20), 5: (3, 20), 6: (1, 20)},
+        ))
+    for index in range(3):
+        turns.append(make(
+            prompt=160_000, accept_n=20, accept_d=100, end_epoch=2000 + index * 10,
+            depth={1: (8, 20), 2: (4, 20), 3: (2, 20), 4: (1, 20), 5: (0, 20), 6: (0, 20)},
+        ))
+    turns.append(make(prompt=50_000, accept_n=90, accept_d=100, end_epoch=3000))
+    for index in range(3):
+        turns.append(make(
+            prompt=50_000, accept_n=55, accept_d=100, lightning=2, end_epoch=4000 + index * 10,
+            depth={1: (11, 20), 2: (6, 20), 3: (3, 20), 4: (1, 20), 5: (0, 20), 6: (0, 20)},
+        ))
+    for index in range(2):
+        turns.append(make(
+            prompt=12_000, accept_n=40, accept_d=100, lightning=4, end_epoch=5000 + index * 10,
+        ))
+
+    context, fill, solo_depth, share_depth = _hit_grids(turns)
+    short = context[("1", "<40k")]
+    assert short.turns == 3 and short.pct is not None and short.pct >= 88, short
+    tall = context[("1", "150k+")]
+    assert tall.pct is not None and tall.pct < 45, tall
+    assert fill[("1", "<50%")].pct is not None and fill[("1", "<50%")].pct >= 88
+    assert fill[("1", ">cap")].pct is not None and fill[("1", ">cap")].pct < 45
+    assert context[("1", "40–70k")].turns == 1
+    assert solo_depth[1].pct is not None and share_depth[1].pct is not None
+    assert solo_depth[1].pct > solo_depth[6].pct
+    assert share_depth[1].pct < solo_depth[1].pct
+
+    wide = matrix_lines(turns, 120, compact=False)
+    flat = [(text, color) for line in wide for text, color in line]
+    shown = lines_to_plain(wide)
+    assert "sessions × context" in shown
+    assert "sessions × cap fill" in shown
+    assert "d1" in shown and "d6" in shown
+    assert any("██" in text and color == "green" for text, color in flat), shown
+    assert any("▁▁" in text and color == "red" for text, color in flat), shown
+    assert any("█·" in text and color == "green" for text, color in flat), shown
+    assert "slides with context" in shown
+    assert "slides with sessions" in shown
+    assert "draft depth" in shown
+
+    narrow = lines_to_plain(matrix_lines(turns, 70, compact=True))
+    assert "sessions × context" in narrow
+    assert "cap fill" not in narrow
+    assert "d1" not in narrow
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="lmstudio-dash",
@@ -2410,7 +2779,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "means prefill or time-to-first-token is most of the wait. "
             "MTP accept is drafted tokens kept; d1/d2/d3 are that rate at each depth. "
             "The sweet-spot panel buckets solo prompts and separates turns that "
-            "shared the engine with another session. Prefill rate is new tokens / TTFT."
+            "shared the engine with another session. Prefill rate is new tokens / TTFT. "
+            "The hit matrix draws MTP accept against parallel sessions, context size, "
+            "context-cap fill, and draft depth."
         ),
     )
     parser.add_argument(

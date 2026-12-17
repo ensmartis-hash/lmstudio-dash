@@ -10,7 +10,11 @@ ln -sf "$PWD/lmstudio-dash-v2" ~/.local/bin/lmstudio-dash-v2
 lmstudio-dash
 lmstudio-dash-v2
 ```
+lmstudio-dash
 <img width="839" height="911" alt="lm-studio-mtp-sweet-spot-cli" src="https://github.com/user-attachments/assets/39c0dfcf-008d-4303-b54f-d99ba9932296" />
+
+lmstudio-dash-v2
+<img width="1715" height="1023" alt="lm-studio-mtp-sweet-spot-cli-grok-enhanced" src="https://github.com/user-attachments/assets/07c7982d-0e0e-44bf-b813-a73f06de925d" />
 
 
 Server logs stay on the machine. This repo is the dashboard only.

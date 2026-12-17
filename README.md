@@ -8,6 +8,8 @@ The script is one Python file and uses the standard library only. Python 3.9 or 
 ln -sf "$PWD/lmstudio-dash" ~/.local/bin/lmstudio-dash
 lmstudio-dash
 ```
+<img width="839" height="911" alt="lm-studio-mtp-sweet-spot-cli" src="https://github.com/user-attachments/assets/39c0dfcf-008d-4303-b54f-d99ba9932296" />
+
 
 Server logs stay on the machine. This repo is the dashboard only.
 

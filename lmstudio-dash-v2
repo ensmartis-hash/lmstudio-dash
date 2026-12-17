@@ -1,0 +1,1388 @@
+#!/usr/bin/env python3
+"""Fullscreen multi-vector cockpit for LM Studio / oMLX MTP logs.
+
+Same log engine as lmstudio-dash. The screen spends every row on the
+constraints that move decode, speculative accept, and prefill:
+
+- eight axes scored against the best this loaded window has measured
+- the short axis for the window, and the short axis for the latest turn
+- measured what-if: solo decode in the same context bucket, and the sweet bucket
+- a cell residual when a turn sits apart from its session-and-context peers
+- Pareto frontier of decode and accept
+- concurrency ribbon, draft-depth ledger, per-turn vector field
+- a turn table that fills whatever rows remain
+
+Usage:
+    lmstudio-dash-v2
+    lmstudio-dash-v2 --once
+    lmstudio-dash-v2 --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import importlib.machinery
+import importlib.util
+import math
+import sys
+import time
+from pathlib import Path
+
+AXES: tuple[tuple[str, str], ...] = (
+    ("decode", "DEC"),
+    ("accept", "ACC"),
+    ("speculate", "TPC"),
+    ("prefill", "PRE"),
+    ("isolation", "ISO"),
+    ("headroom", "CAP"),
+    ("calm", "MEM"),
+    ("latency", "TTF"),
+)
+
+SORTS = ("time", "decode", "accept", "joint", "prompt", "sessions")
+
+WINDOW_HINT = {
+    "decode": "decode sits under the window peak",
+    "accept": "speculative accept sits under the window peak",
+    "speculate": "tok/cycle sits under the window peak",
+    "prefill": "prefill rate sits under the healthy buckets",
+    "isolation": "concurrency is the short axis across the window",
+    "headroom": "context fill is the short axis across the window",
+    "calm": "memory pressure is the short axis across the window",
+    "latency": "time to first token is the short axis across the window",
+}
+
+ZONE_HEADROOM = {"sweet": 100.0, "decay": 58.0, "cliff": 28.0, "thin": 74.0}
+
+
+def load_engine():
+    path = Path(__file__).resolve().with_name("lmstudio-dash")
+    if not path.is_file():
+        print(f"v1 engine is missing beside this script: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    loader = importlib.machinery.SourceFileLoader("lmstudio_dash_v1", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        print(f"could not load {path}", file=sys.stderr)
+        raise SystemExit(1)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+engine = load_engine()
+
+
+def clamp(value: float) -> float:
+    return max(0.0, min(100.0, value))
+
+
+def score_color(score: float | None) -> str:
+    if score is None:
+        return "dim"
+    if score >= 75:
+        return "green"
+    if score >= 45:
+        return "yellow"
+    return "red"
+
+
+def glyph_for(score: float | None) -> tuple[str, str]:
+    if score is None:
+        return "·", "dim"
+    if score >= 88:
+        return "█", "green"
+    if score >= 75:
+        return "▓", "green"
+    if score >= 60:
+        return "▒", "yellow"
+    if score >= 45:
+        return "░", "yellow"
+    return "▁", "red"
+
+
+def joint_score(scores: dict[str, float | None]) -> float | None:
+    values = [score for score in scores.values() if score is not None]
+    if not values:
+        return None
+    log_sum = sum(math.log(max(score, 1.0)) for score in values)
+    return math.exp(log_sum / len(values))
+
+
+def bind_axis(scores: dict[str, float | None]) -> tuple[str | None, float | None]:
+    present = [(key, score) for key, score in scores.items() if score is not None]
+    if not present:
+        return None, None
+    key, score = min(present, key=lambda item: item[1])
+    return key, score
+
+
+def axis_code(key: str | None) -> str:
+    for name, code in AXES:
+        if name == key:
+            return code
+    return "—"
+
+
+def cap_fill_score(fill: float) -> float:
+    if fill <= 0.50:
+        return 100.0
+    if fill <= 1.0:
+        return 100.0 - (fill - 0.50) / 0.50 * 60.0
+    return max(8.0, 40.0 - (fill - 1.0) * 90.0)
+
+
+class Reference:
+    def __init__(self) -> None:
+        self.decode: float | None = None
+        self.accept: float | None = None
+        self.tpc: float | None = None
+        self.prefill: float | None = None
+        self.knee_lo: int | None = None
+
+
+def make_reference(spot, turns: list) -> Reference:
+    ref = Reference()
+    solo = [bucket for bucket in spot.solo if bucket.n >= 2]
+    decodes = [bucket.decode for bucket in solo if bucket.decode]
+    accepts = [bucket.accept for bucket in solo if bucket.accept]
+    cycles = [bucket.tpc for bucket in solo if bucket.tpc]
+    prefills = [
+        bucket.prefill
+        for bucket in solo
+        if bucket.prefill is not None and bucket.hi <= 100_000
+    ]
+    ref.decode = max(decodes) if decodes else None
+    ref.accept = max(accepts) if accepts else None
+    ref.tpc = max(cycles) if cycles else None
+    ref.prefill = engine.median([value for value in prefills if value is not None])
+    seen_sweet = False
+    for bucket in spot.solo:
+        if bucket.zone == "sweet" and bucket.n >= 2:
+            seen_sweet = True
+        elif seen_sweet and bucket.zone in ("decay", "cliff") and bucket.n >= 2:
+            ref.knee_lo = bucket.lo
+            break
+    if ref.decode is None:
+        raw = [turn.tok_s for turn in turns if turn.tok_s]
+        ref.decode = max(raw) if raw else None
+    if ref.accept is None:
+        raw = [turn.accept_pct for turn in turns if turn.accept_pct is not None]
+        ref.accept = max(raw) if raw else None
+    if ref.tpc is None:
+        raw = [turn.tok_cycle for turn in turns if turn.tok_cycle]
+        ref.tpc = engine.median(raw)
+    if ref.prefill is None:
+        raw = [
+            turn.new_per_ttft
+            for turn in turns
+            if turn.new_per_ttft is not None and (turn.suffix or 0) >= 32
+        ]
+        ref.prefill = engine.median(raw)
+    return ref
+
+
+def context_zone(turn, spot) -> str:
+    if turn.prompt is None:
+        return ""
+    for bucket in spot.solo:
+        if bucket.lo <= turn.prompt < bucket.hi:
+            return bucket.zone
+    return ""
+
+
+def score_turn(turn, ref: Reference, spot) -> dict[str, float | None]:
+    scores: dict[str, float | None] = {key: None for key, _code in AXES}
+    if turn.tok_s is not None and ref.decode:
+        scores["decode"] = clamp(100.0 * turn.tok_s / ref.decode)
+    if turn.accept_pct is not None and ref.accept:
+        scores["accept"] = clamp(100.0 * turn.accept_pct / ref.accept)
+    if turn.tok_cycle is not None and ref.tpc:
+        scores["speculate"] = clamp(100.0 * turn.tok_cycle / ref.tpc)
+    if turn.new_per_ttft is not None and ref.prefill and (turn.suffix or 0) >= 32:
+        scores["prefill"] = clamp(100.0 * turn.new_per_ttft / ref.prefill)
+    if turn.sessions <= 1:
+        scores["isolation"] = 100.0
+    else:
+        found = engine._bucket_of(turn.prompt)
+        matched = None
+        if found and turn.tok_s:
+            for bucket in spot.solo:
+                if bucket.label == found[2] and bucket.n >= 2 and bucket.decode:
+                    matched = clamp(100.0 * turn.tok_s / bucket.decode)
+                    break
+        if matched is None:
+            matched = clamp(100.0 / max(1, turn.sessions))
+        scores["isolation"] = matched
+    headroom_parts: list[float] = []
+    if turn.prompt and turn.ctx_cap:
+        headroom_parts.append(cap_fill_score(turn.prompt / turn.ctx_cap))
+    zone = context_zone(turn, spot)
+    if zone in ZONE_HEADROOM:
+        headroom_parts.append(ZONE_HEADROOM[zone])
+    elif ref.knee_lo is not None and turn.prompt is not None:
+        headroom_parts.append(100.0 if turn.prompt < ref.knee_lo else 48.0)
+    if headroom_parts:
+        scores["headroom"] = min(headroom_parts)
+    if turn.pressure == "hard" and turn.throttled:
+        scores["calm"] = 8.0
+    elif turn.pressure == "hard":
+        scores["calm"] = 15.0
+    elif turn.pressure == "soft" or turn.throttled or turn.prefill_over >= 3:
+        scores["calm"] = 48.0
+    else:
+        scores["calm"] = 100.0
+    if turn.ttft is not None:
+        if turn.ttft < 0.5:
+            latency = 100.0
+        elif turn.ttft < 1.5:
+            latency = 75.0
+        elif turn.ttft < 4.0:
+            latency = 45.0
+        else:
+            latency = 18.0
+        share = turn.ttft_share
+        if share is not None and share > 0.45:
+            latency = min(latency, 40.0)
+        scores["latency"] = latency
+    return scores
+
+
+def window_binding(scored: list[tuple]) -> tuple[str | None, float | None]:
+    medians: dict[str, float] = {}
+    for key, _code in AXES:
+        values = [scores[key] for _turn, scores in scored if scores.get(key) is not None]
+        if len(values) >= 2:
+            mid = engine.median(values)
+            if mid is not None:
+                medians[key] = mid
+    if not medians:
+        return None, None
+    key = min(medians, key=lambda name: medians[name])
+    return key, medians[key]
+
+
+def regime(turns: list, spot) -> tuple[str, str]:
+    usable = [turn for turn in turns if turn.tok_s is not None and turn.prompt is not None]
+    if len(usable) < 4:
+        return "THIN", "fewer than 4 scored completions — raise --seed"
+    recent = usable[-8:]
+    stressed = sum(1 for turn in recent if turn.pressure == "hard" or turn.throttled)
+    if stressed >= 3:
+        return "PRESSURE", f"{stressed} of the last {len(recent)} turns are throttled or in hard memory"
+    if any(bucket.zone == "cliff" and bucket.n >= 2 for bucket in spot.solo):
+        return "PREFILL", "a context bucket is in the prefill cliff"
+    fills = [
+        turn.prompt / turn.ctx_cap
+        for turn in recent
+        if turn.prompt and turn.ctx_cap
+    ]
+    med_fill = engine.median(fills) if fills else None
+    if med_fill is not None and med_fill >= 0.90:
+        return "WINDOW", f"recent prompts fill {med_fill:.0%} of the cap"
+    parallel = sum(1 for turn in recent if turn.sessions >= 2) / len(recent)
+    if parallel >= 0.60:
+        return "PARALLEL", f"{parallel:.0%} of recent turns shared the engine"
+    if any(bucket.zone == "sweet" and bucket.n >= 2 for bucket in spot.solo):
+        return "SWEET", spot.target
+    return "MIXED", spot.bend or spot.target or "the window is mixed"
+
+
+def regime_color(name: str) -> str:
+    if name in ("SWEET",):
+        return "green"
+    if name in ("PRESSURE", "PREFILL"):
+        return "red"
+    if name in ("PARALLEL", "WINDOW"):
+        return "yellow"
+    if name == "THIN":
+        return "dim"
+    return "cyan"
+
+
+def what_if_lines(turn, spot) -> list[str]:
+    lines: list[str] = []
+    found = engine._bucket_of(turn.prompt) if turn.prompt else None
+    if found and turn.tok_s and turn.sessions >= 2:
+        for bucket in spot.solo:
+            if bucket.label == found[2] and bucket.n >= 2 and bucket.decode:
+                gap = bucket.decode - turn.tok_s
+                lines.append(
+                    f"solo {bucket.label} measured {bucket.decode:.0f} tok/s ({gap:+.0f} on this turn)"
+                )
+                break
+    sweet = [bucket for bucket in spot.solo if bucket.zone == "sweet" and bucket.n >= 2 and bucket.decode]
+    if sweet:
+        chosen = sweet[-1]
+        lines.append(f"sweet {chosen.label} measured {chosen.decode:.0f} tok/s")
+    return lines
+
+
+def peer_note(turn, turns: list, outliers: set[int]) -> str:
+    if turn.tok_s is None or turn.prompt is None:
+        return ""
+    found = engine._bucket_of(turn.prompt)
+    if found is None:
+        return ""
+    peers: list[float] = []
+    for other in turns:
+        if other is turn or id(other) in outliers or other.tok_s is None or other.prompt is None:
+            continue
+        if other.sessions != turn.sessions:
+            continue
+        bucket = engine._bucket_of(other.prompt)
+        if bucket and bucket[2] == found[2]:
+            peers.append(other.tok_s)
+    if len(peers) < 2:
+        return ""
+    base = engine.median(peers)
+    if not base:
+        return ""
+    ratio = turn.tok_s / base
+    if 0.85 <= ratio <= 1.15:
+        return ""
+    return (
+        f"cell {ratio:.0%} of {turn.sessions}-session {found[2]} "
+        f"({base:.0f} tok/s, n={len(peers)})"
+    )
+
+
+def frontier(turns: list, outliers: set[int]) -> list:
+    points = [
+        turn
+        for turn in turns
+        if id(turn) not in outliers and turn.tok_s is not None and turn.accept_pct is not None
+    ]
+    front = []
+    for turn in points:
+        dominated = False
+        for other in points:
+            if other is turn:
+                continue
+            if (
+                other.tok_s >= turn.tok_s
+                and other.accept_pct >= turn.accept_pct
+                and (other.tok_s > turn.tok_s or other.accept_pct > turn.accept_pct)
+            ):
+                dominated = True
+                break
+        if not dominated:
+            front.append(turn)
+    front.sort(key=lambda turn: -(turn.tok_s or 0))
+    unique = []
+    seen: set[tuple] = set()
+    for turn in front:
+        found = engine._bucket_of(turn.prompt)
+        label = found[2] if found else "—"
+        key = (round(turn.tok_s or 0), round(turn.accept_pct or 0), label, turn.sessions)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(turn)
+        if len(unique) == 4:
+            break
+    return unique
+
+
+def concurrency_ribbon(turns: list, width: int) -> str:
+    spans = []
+    for turn in turns:
+        if turn.end_epoch and turn.elapsed:
+            spans.append((turn.end_epoch - turn.elapsed, turn.end_epoch))
+    if len(spans) < 2 or width < 8:
+        return ""
+    lo = min(start for start, _end in spans)
+    hi = max(end for _start, end in spans)
+    if hi <= lo:
+        return ""
+    glyphs = " ▁▂▃▄▅▆▇█"
+    out = []
+    bins = width
+    for index in range(bins):
+        mid = lo + (hi - lo) * (index + 0.5) / bins
+        depth = sum(1 for start, end in spans if start <= mid <= end)
+        out.append(glyphs[min(8, depth)])
+    return "".join(out)
+
+
+def raw_value(turn, key: str) -> str:
+    if key == "decode":
+        return f"{turn.tok_s:.0f} tok" if turn.tok_s is not None else "—"
+    if key == "accept":
+        return engine.fmt_pct(turn.accept_pct, 0)
+    if key == "speculate":
+        return f"{turn.tok_cycle:.2f}" if turn.tok_cycle is not None else "—"
+    if key == "prefill":
+        return engine.fmt_rate(turn.new_per_ttft)
+    if key == "isolation":
+        return f"ses {turn.sessions}"
+    if key == "headroom":
+        if turn.prompt and turn.ctx_cap:
+            return f"{turn.prompt / turn.ctx_cap:.0%}"
+        return "—"
+    if key == "calm":
+        if turn.pressure == "hard" and turn.throttled:
+            return "hard+thr"
+        if turn.pressure in ("soft", "hard"):
+            return turn.pressure
+        if turn.throttled:
+            return "throttled"
+        return "calm"
+    if key == "latency":
+        return engine.fmt_secs(turn.ttft)
+    return "—"
+
+
+def raw_label(turn, key: str, spot) -> str:
+    if key == "headroom":
+        zone = context_zone(turn, spot)
+        if turn.prompt and turn.ctx_cap:
+            fill = f"{turn.prompt / turn.ctx_cap:.0%}"
+            return f"{fill} {zone}".strip()
+        return zone or "—"
+    return raw_value(turn, key)
+
+
+def bind_detail(axis: str, turn, ref: Reference, score: float, spot=None) -> str:
+    code = axis_code(axis)
+    if axis == "decode" and turn.tok_s is not None and ref.decode:
+        return f"{code} {score:.0f}  decode {turn.tok_s:.0f} tok/s, window peak {ref.decode:.0f}"
+    if axis == "accept" and turn.accept_pct is not None and ref.accept:
+        return f"{code} {score:.0f}  accept {turn.accept_pct:.0f}%, window peak {ref.accept:.0f}%"
+    if axis == "speculate" and turn.tok_cycle is not None and ref.tpc:
+        return f"{code} {score:.0f}  {turn.tok_cycle:.2f} tok/cycle, window peak {ref.tpc:.2f}"
+    if axis == "prefill" and ref.prefill:
+        return f"{code} {score:.0f}  prefill {engine.fmt_rate(turn.new_per_ttft)} new/TTFT, healthy {engine.fmt_rate(ref.prefill)}"
+    if axis == "isolation":
+        found = engine._bucket_of(turn.prompt) if spot is not None else None
+        solo_known = False
+        if found and spot is not None:
+            solo_known = any(
+                bucket.label == found[2] and bucket.n >= 2 and bucket.decode
+                for bucket in spot.solo
+            )
+        if turn.sessions <= 1:
+            return f"{code} {score:.0f}  this turn ran solo"
+        if not solo_known:
+            return (
+                f"{code} {score:.0f}  {turn.sessions} sessions, "
+                "solo baseline for this bucket is still thin"
+            )
+        return f"{code} {score:.0f}  {turn.sessions} live sessions on this turn"
+    if axis == "headroom":
+        return f"{code} {score:.0f}  context headroom on this turn"
+    if axis == "calm":
+        bits = []
+        if turn.pressure in ("soft", "hard"):
+            bits.append(f"mem {turn.pressure}")
+        if turn.throttled:
+            bits.append("prefill throttled")
+        if turn.prefill_over >= 3:
+            bits.append("prefill over the memory cap")
+        if turn.joined:
+            bits.append("late-join")
+        detail = ", ".join(bits) if bits else "memory and throttle are calm"
+        return f"{code} {score:.0f}  {detail}"
+    if axis == "latency" and turn.ttft is not None:
+        return f"{code} {score:.0f}  first token {engine.fmt_secs(turn.ttft)}"
+    return f"{code} {score:.0f}"
+
+
+def signal_line(turn, spot) -> str:
+    bits = [f"ses {turn.sessions}"]
+    zone = context_zone(turn, spot)
+    if zone:
+        bits.append(zone)
+    if turn.prompt and turn.ctx_cap:
+        bits.append(f"cap {turn.prompt / turn.ctx_cap:.0%} of {engine.fmt_tokens(turn.ctx_cap)}")
+    if turn.per_token_kb:
+        bits.append(f"KV {turn.per_token_kb:.0f} KB/tok")
+    if turn.pressure in ("soft", "hard"):
+        bits.append(f"mem {turn.pressure}")
+    if turn.throttled:
+        bits.append("throttled")
+    if turn.joined:
+        bits.append("late-join")
+    if turn.finish:
+        bits.append(turn.finish)
+    return " · ".join(bits)
+
+
+def depth_line(turns: list, width: int):
+    parts = [("d ", "dim")]
+    for level in range(1, 7):
+        _num, den, pct = engine.depth_accept(turns, level)
+        if not den or pct is None:
+            parts.append(("·· ", "dim"))
+            continue
+        glyph, color = engine._hit_glyph(pct, 2)
+        parts.append((glyph, color))
+        parts.append((f"{pct:.0f} ", "text"))
+    return engine.clip_line(parts, width)
+
+
+def help_lines(width: int) -> list:
+    rows = [
+        "GROK V2  the cockpit maps eight axes onto the loaded window",
+        "DEC decode tok/s against the solo peak      ACC accept against the solo peak",
+        "TPC tok/cycle against the solo peak         PRE new tokens / TTFT against healthy prefill",
+        "ISO speed kept versus solo in that bucket   CAP cap fill and distance under the decay knee",
+        "MEM throttle and memory pressure            TTF time to first token",
+        "The short axis is the bind. WINDOW is the median across the load. LATEST is this turn.",
+        "WHAT-IF quotes measured solo decode in the same bucket, and the sweet bucket.",
+        "CELL appears when this turn sits apart from peers with the same sessions and context.",
+        "FRONTIER turns are undominated on decode and accept together.",
+        "q quit    p pause    c clear    j/k scroll    g/G top/end",
+        "s cycle sort    1-8 emphasize an axis, weakest turns first    0 clear    ? close",
+    ]
+    return [engine.plain(engine.fit(row, width), "text" if index else "title") for index, row in enumerate(rows)]
+
+
+def allocate(width: int, height: int) -> dict[str, int]:
+    header, footer = 2, 1
+    remain = max(0, height - header - footer)
+    spec = {"header": header, "footer": footer, "cockpit": 0, "matrix": 0, "field": 0, "table": 0}
+    if remain <= 0:
+        return spec
+    if height < 20 or width < 70:
+        spec["table"] = remain
+        return spec
+    narrow = width < 110
+    if narrow:
+        table = max(6, remain // 3)
+        field = min(5, remain // 6)
+        matrix = min(7, max(0, remain // 4))
+    else:
+        table = max(8, min(18, remain // 3))
+        field = min(8, max(3, remain // 7))
+        matrix = 9 if remain >= 40 else 7
+    while table + field + matrix > remain and matrix > 0:
+        matrix -= 1
+    while table + field + matrix > remain and field > 0:
+        field -= 1
+    while table + field + matrix > remain and table > 4:
+        table -= 1
+    cockpit = remain - table - field - matrix
+    if cockpit < 8:
+        need = 8 - cockpit
+        take_field = min(need, field)
+        field -= take_field
+        need -= take_field
+        take_matrix = min(need, max(0, matrix - 4))
+        matrix -= take_matrix
+        cockpit = remain - table - field - matrix
+    spec.update(cockpit=max(0, cockpit), matrix=matrix, field=field, table=table)
+    return spec
+
+
+def bar_spans(score: float | None, width: int):
+    if width <= 0:
+        return []
+    if score is None:
+        return [("·" * width, "dim")]
+    filled = max(0, min(width, int(round(score / 100.0 * width))))
+    parts = []
+    if filled:
+        parts.append(("█" * filled, score_color(score)))
+    if filled < width:
+        parts.append(("░" * (width - filled), "dim"))
+    return parts
+
+
+def vector_rows(turn, scores, medians, binding, spot, ref, outliers, turns, width: int, height: int) -> list:
+    if height <= 0:
+        return []
+    if height < 9:
+        return compact_vectors(turn, scores, binding, spot, width, height)
+    lines = []
+    joint = joint_score(scores)
+    joint_s = f"{joint:.0f}" if joint is not None else "—"
+    lines.append(engine.ln(("VECTORS  ", "title"), (f"joint {joint_s}", score_color(joint))))
+    bar_w = 12 if width < 48 else 16
+    for key, code in AXES:
+        if len(lines) >= height:
+            break
+        score = scores.get(key)
+        score_s = f"{score:3.0f}" if score is not None else "  —"
+        win = medians.get(key)
+        win_s = f"{win:3.0f}" if win is not None else "  —"
+        label_color = "cyan" if binding == key else "dim"
+        row = [("▶" if binding == key else " ", "red" if binding == key else "dim")]
+        row.append((f"{code} ", label_color))
+        row.extend(bar_spans(score, bar_w))
+        row.append((f" {score_s} ", score_color(score)))
+        row.append((f"{raw_label(turn, key, spot):<10}", "text"))
+        row.append((f"w{win_s}", "dim"))
+        lines.append(engine.clip_line(row, width))
+    axis, score = bind_axis(scores)
+    if axis and score is not None and len(lines) < height:
+        lines.append(engine.plain(engine.fit(bind_detail(axis, turn, ref, score, spot), width), score_color(score)))
+    if len(lines) < height:
+        lines.append(engine.plain(engine.fit(signal_line(turn, spot), width), "yellow"))
+    for text in what_if_lines(turn, spot):
+        if len(lines) >= height:
+            break
+        lines.append(engine.plain(engine.fit(text, width), "cyan"))
+    note = peer_note(turn, turns, outliers)
+    if note and len(lines) < height:
+        lines.append(engine.plain(engine.fit(note, width), "yellow"))
+    return lines[:height]
+
+
+def compact_vectors(turn, scores, binding, spot, width: int, height: int) -> list:
+    parts = [("now ", "dim")]
+    for key, _code in AXES:
+        glyph, color = glyph_for(scores.get(key))
+        if binding == key:
+            color = "red"
+        parts.append((glyph, color))
+    joint = joint_score(scores)
+    axis, score = bind_axis(scores)
+    if axis and score is not None:
+        parts.append((f"  {axis_code(axis)} {score:.0f}", score_color(score)))
+    if joint is not None:
+        parts.append((f"  joint {joint:.0f}", score_color(joint)))
+    lines = [engine.clip_line(parts, width)]
+    if height >= 2 and axis and score is not None:
+        lines.append(engine.plain(engine.fit(signal_line(turn, spot), width), "yellow"))
+    for text in what_if_lines(turn, spot):
+        if len(lines) >= height:
+            break
+        lines.append(engine.plain(engine.fit(text, width), "cyan"))
+    return lines[:height]
+
+
+def sweet_column(spot, width: int, height: int) -> list:
+    rows = engine.sweet_lines(spot, width, compact=width < 72)
+    fitted = []
+    for row in rows[:height]:
+        if len(row) == 1:
+            text, color = row[0]
+            row = engine.plain(engine.fit(text, width), color)
+        fitted.append(engine.clip_line(row, width))
+    return fitted
+
+
+def side_column(turns, spot, outliers, inflight, active: int, width: int, height: int) -> list:
+    lines = [engine.plain("FRONTIER", "title")]
+    rows = frontier(turns, outliers)
+    if not rows:
+        lines.append(engine.plain("frontier waits for decode and accept", "dim"))
+    for turn in rows:
+        if len(lines) >= height:
+            break
+        found = engine._bucket_of(turn.prompt)
+        label = found[2] if found else "—"
+        text = (
+            f"{turn.tok_s:.0f} tok/s  {engine.fmt_pct(turn.accept_pct, 0)}  "
+            f"{label}  s{turn.sessions}"
+        )
+        lines.append(engine.plain(engine.fit(text, width), "text"))
+    ribbon_w = max(8, width - 6)
+    ribbon = concurrency_ribbon(turns, ribbon_w)
+    if ribbon and len(lines) < height:
+        lines.append(engine.ln(("load ", "dim"), (ribbon, "cyan")))
+    if len(lines) < height:
+        lines.append(depth_line(turns, width))
+    if active and len(lines) < height:
+        lines.append(engine.plain(f"{active} active", "yellow"))
+    if inflight is not None and getattr(inflight, "has_body", False) and len(lines) < height:
+        lines.append(engine.plain(engine.fit("in flight  " + engine.one_line(inflight), width), "yellow"))
+    if spot.dials and len(lines) < height:
+        lines.append(engine.plain(engine.fit("dial  " + spot.dials[0].text, width), "yellow"))
+    return [engine.clip_line(row, width) for row in lines[:height]]
+
+
+def paint(line, width: int):
+    clipped = engine.clip_line(line, width)
+    used = sum(len(text) for text, _color in clipped)
+    if used < width:
+        clipped = list(clipped) + [(" " * (width - used), "dim")]
+    return clipped
+
+
+def zip_columns(columns: list[list], widths: list[int], height: int) -> list:
+    total = sum(widths) + max(0, len(widths) - 1)
+    rows = []
+    for y in range(height):
+        row = []
+        for index, column in enumerate(columns):
+            if index:
+                row.append((" ", "dim"))
+            line = column[y] if y < len(column) else engine.plain("")
+            row.extend(paint(line, widths[index]))
+        rows.append(engine.clip_line(row, total))
+    return rows
+
+
+def fit_matrix(lines: list, height: int) -> list:
+    """Prefer the four session rows and the legend over the banner line."""
+    body = list(lines)
+    if height < len(body) and body:
+        banner = "".join(text for text, _color in body[0])
+        if banner.startswith("HIT MATRIX"):
+            body = body[1:]
+    fitted = fit_block(body, height)
+    while len(fitted) < height:
+        fitted.append(engine.plain(""))
+    return fitted
+
+
+def fit_block(lines: list, height: int) -> list:
+    """Keep a trailing hit-matrix legend when the block has to be shortened."""
+    if height <= 0:
+        return []
+    if len(lines) <= height:
+        return list(lines)
+    if height >= 3:
+        legend = lines[-1]
+        text = "".join(part for part, _color in legend)
+        if text.startswith("hit "):
+            return list(lines[: height - 1]) + [legend]
+    return list(lines[:height])
+
+
+def reclaim(spec: dict[str, int], n_turns: int) -> dict[str, int]:
+    """Give unused field and table rows to the cockpit when the window is short."""
+    field_need = min(spec["field"], n_turns)
+    spec["cockpit"] += spec["field"] - field_need
+    spec["field"] = field_need
+    useful = 1 + n_turns + 1
+    if n_turns and spec["table"] > useful + 4:
+        extra = spec["table"] - max(useful, 6)
+        spec["table"] -= extra
+        spec["cockpit"] += extra
+    return spec
+
+
+def field_rows(scored: list, width: int, height: int, emphasis: int) -> list:
+    if height <= 0 or not scored:
+        return [engine.plain("field  waiting for scored turns", "dim")][:height] if height else []
+    lines = []
+    chosen = scored[-height:]
+    emphasize = AXES[emphasis - 1][0] if emphasis else None
+    for turn, scores in chosen:
+        parts = [(engine.clock(turn.ts) + " ", "dim"), (f"s{turn.sessions:<2}", "dim")]
+        axis, bscore = bind_axis(scores)
+        for key, _code in AXES:
+            glyph, color = glyph_for(scores.get(key))
+            if emphasize == key:
+                color = "cyan"
+            elif axis == key and bscore is not None and bscore < 45:
+                color = "red"
+            parts.append((glyph, color))
+        if axis and bscore is not None:
+            parts.append((f" {axis_code(axis)} {bscore:.0f}", score_color(bscore)))
+        lines.append(engine.clip_line(parts, width))
+    return lines
+
+
+def ordered_rows(scored: list, sort: str, emphasis: int) -> list:
+    if emphasis:
+        key_name = AXES[emphasis - 1][0]
+
+        def axis_key(item):
+            score = item[1].get(key_name)
+            return (score is None, score if score is not None else 9999.0)
+
+        return sorted(scored, key=axis_key)
+    if sort == "decode":
+        return sorted(scored, key=lambda item: -(item[0].tok_s or -1))
+    if sort == "accept":
+        return sorted(scored, key=lambda item: -(item[0].accept_pct or -1))
+    if sort == "joint":
+        return sorted(scored, key=lambda item: -(joint_score(item[1]) or -1))
+    if sort == "prompt":
+        return sorted(scored, key=lambda item: item[0].prompt or 10**12)
+    if sort == "sessions":
+        return sorted(scored, key=lambda item: (-item[0].sessions, -(item[0].tok_s or 0)))
+    return list(scored)
+
+
+def table_rows(scored: list, spot, width: int, height: int, scroll: int, sort: str, emphasis: int) -> list:
+    if height <= 0:
+        return []
+    show_prefill = width >= 108
+    show_cap = width >= 120
+    show_zone = width >= 132
+    header = f"{'TIME':<8} {'PROMPT':>7} {'SES':>3} {'DEC':>6} {'ACC':>5} {'TPC':>5} {'JOINT':>5} {'BIND':>4}"
+    if show_prefill:
+        header += f" {'PRE':>6}"
+    if show_cap:
+        header += f" {'CAP':>5}"
+    if show_zone:
+        header += "  ZONE"
+    lines = [engine.plain(engine.fit(header, width), "title")]
+    room = height - 1
+    if room <= 0:
+        return lines[:height]
+    rows = ordered_rows(scored, sort, emphasis)
+    if not rows:
+        lines.append(engine.plain("no completions parsed yet — waiting for the log", "dim"))
+        return lines[:height]
+    if sort == "time" and not emphasis:
+        max_scroll = max(0, len(rows) - room)
+        scroll = max(0, min(scroll, max_scroll))
+        end = len(rows) - scroll
+        start = max(0, end - room)
+    else:
+        max_scroll = max(0, len(rows) - room)
+        scroll = max(0, min(scroll, max_scroll))
+        start = scroll
+        end = start + room
+    visible = rows[start:end]
+    last_turn = scored[-1][0] if scored else None
+    for turn, scores in visible:
+        joint = joint_score(scores)
+        axis, bscore = bind_axis(scores)
+        text = (
+            f"{engine.clock(turn.ts):<8} {engine.fmt_tokens(turn.prompt):>7} {turn.sessions:>3} "
+            f"{engine.fmt_num(turn.tok_s):>6} {engine.fmt_pct(turn.accept_pct, 0):>5} "
+            f"{engine.fmt_num(turn.tok_cycle, 2):>5} "
+            f"{(f'{joint:.0f}' if joint is not None else '—'):>5} {axis_code(axis):>4}"
+        )
+        if show_prefill:
+            text += f" {engine.fmt_rate(turn.new_per_ttft):>6}"
+        if show_cap:
+            fill = f"{turn.prompt / turn.ctx_cap:.0%}" if turn.prompt and turn.ctx_cap else "—"
+            text += f" {fill:>5}"
+        if show_zone:
+            text += "  " + (context_zone(turn, spot) or "—")
+        color = score_color(bscore)
+        if color == "green":
+            color = "text"
+        if sort == "time" and not emphasis and turn is last_turn and scroll == 0:
+            color = "cyan"
+        lines.append(engine.plain(engine.fit(text, width), color))
+    while len(lines) < height:
+        lines.append(engine.plain(""))
+    return lines[:height]
+
+
+def cockpit(turns, scored, spot, ref, outliers, inflight, active, width, height, emphasis: int) -> list:
+    if height <= 0:
+        return []
+    medians: dict[str, float] = {}
+    for key, _code in AXES:
+        values = [scores[key] for _turn, scores in scored if scores.get(key) is not None]
+        mid = engine.median(values) if values else None
+        if mid is not None:
+            medians[key] = mid
+    last = scored[-1] if scored else None
+    if width >= 156:
+        left_w, right_w = 44, 42
+    else:
+        left_w, right_w = 42, 32
+    mid_w = width - left_w - right_w - 2
+    mosaic = width >= 120 and height >= 8 and mid_w >= 32 and last is not None
+    if mosaic:
+        turn, scores = last
+        axis, _score = bind_axis(scores)
+        left = vector_rows(turn, scores, medians, axis, spot, ref, outliers, turns, left_w, height)
+        mid = sweet_column(spot, mid_w, height)
+        right = side_column(turns, spot, outliers, inflight, active, right_w, height)
+        while len(left) < height:
+            left.append(engine.plain(""))
+        while len(mid) < height:
+            mid.append(engine.plain(""))
+        while len(right) < height:
+            right.append(engine.plain(""))
+        return zip_columns([left, mid, right], [left_w, mid_w, right_w], height)
+    lines = []
+    if last is not None:
+        turn, scores = last
+        axis, _score = bind_axis(scores)
+        block_h = height if height < 12 else min(height, 14)
+        lines.extend(vector_rows(turn, scores, medians, axis, spot, ref, outliers, turns, width, block_h))
+    remain = height - len(lines)
+    if remain > 0:
+        lines.extend(sweet_column(spot, width, remain))
+    if len(lines) < height:
+        lines.extend(side_column(turns, spot, outliers, inflight, active, width, height - len(lines)))
+    while len(lines) < height:
+        lines.append(engine.plain(""))
+    return [engine.clip_line(line, width) for line in lines[:height]]
+
+
+def header_lines(turns, scored, spot, width, source, status, active) -> list:
+    model = ""
+    if turns and turns[-1].model:
+        model = turns[-1].model
+    status_color = "yellow" if status != "LIVE" else "green"
+    joint = joint_score(scored[-1][1]) if scored else None
+    meta = f"{source}   {len(turns)} turns"
+    if active:
+        meta += f"   {active} active"
+    if joint is not None:
+        meta += f"   joint {joint:.0f}"
+    right = f"{model}  " if model else ""
+    gap = max(1, width - len("GROK V2") - len(meta) - len(right) - len(status))
+    # Keep the meta next to the title and pin model + status to the right edge.
+    meta_room = max(0, width - len("GROK V2") - len(right) - len(status) - 2)
+    meta = engine.fit(meta, meta_room)
+    gap = max(1, width - len("GROK V2") - 1 - len(meta) - len(right) - len(status))
+    title = engine.ln(
+        ("GROK V2", "title"),
+        (" ", "dim"),
+        (meta, "dim"),
+        (" " * gap, "dim"),
+        (right, "cyan"),
+        (status, status_color),
+    )
+    name, score = window_binding(scored)
+    latest_name, latest_score = bind_axis(scored[-1][1]) if scored else (None, None)
+    reg_name, reg_text = regime(turns, spot) if turns else ("THIN", "waiting for a completion")
+    parts = []
+    if name and score is not None:
+        parts.append(("WINDOW ", "dim"))
+        parts.append((f"{axis_code(name)} {score:.0f}  {WINDOW_HINT[name]}", score_color(score)))
+    else:
+        parts.append(("WINDOW  waiting for a few scored turns", "dim"))
+    parts.append(("    ", "dim"))
+    if latest_name and latest_score is not None:
+        parts.append(("LATEST ", "dim"))
+        parts.append((f"{axis_code(latest_name)} {latest_score:.0f}", score_color(latest_score)))
+    else:
+        parts.append(("LATEST  waiting for a completion", "dim"))
+    parts.append(("    ", "dim"))
+    parts.append((reg_name + "  " + reg_text, regime_color(reg_name)))
+    return [engine.clip_line(title, width), engine.clip_line(parts, width)]
+
+
+def footer_line(width: int, sort: str, emphasis: int, scroll: int):
+    if emphasis:
+        mode = f"axis {axis_code(AXES[emphasis - 1][0])}"
+    else:
+        mode = f"sort {sort}"
+    text = (
+        "q quit   p pause   c clear   j/k scroll   g/G top/end   "
+        "s sort   1-8 axis   0 clear   ? help    "
+        f"{mode}   scroll {scroll}"
+    )
+    return engine.plain(engine.fit(text, width), "dim")
+
+
+def build_v2(
+    turns: list,
+    inflight,
+    width: int,
+    height: int,
+    source: str,
+    paused: bool,
+    scroll: int,
+    active: int = 0,
+    status: str | None = None,
+    sort: str = "time",
+    emphasis: int = 0,
+    help_on: bool = False,
+) -> list:
+    width = max(40, width)
+    height = max(8, height)
+    if status is None:
+        status = "PAUSED" if paused else "LIVE"
+    spot = engine.analyze(turns)
+    ref = make_reference(spot, turns)
+    outliers = engine._outlier_ids(turns)
+    scored = [(turn, score_turn(turn, ref, spot)) for turn in turns if turn.prompt is not None or turn.tok_s is not None]
+    if not scored:
+        scored = [(turn, score_turn(turn, ref, spot)) for turn in turns]
+    spec = reclaim(allocate(width, height), len(scored))
+    lines = header_lines(turns, scored, spot, width, source, status, active)
+    if help_on:
+        body = help_lines(width)
+        body_h = height - spec["header"] - spec["footer"]
+        while len(body) < body_h:
+            body.append(engine.plain(""))
+        lines.extend(engine.clip_line(line, width) for line in body[:body_h])
+    elif height < 20 or width < 70:
+        lines.extend(table_rows(scored, spot, width, spec["table"], scroll, sort, emphasis))
+    else:
+        lines.extend(
+            cockpit(
+                turns, scored, spot, ref, outliers, inflight, active,
+                width, spec["cockpit"], emphasis,
+            )
+        )
+        matrix = engine.matrix_lines(turns, width, compact=spec["matrix"] < 12 or width < 110)
+        lines.extend(engine.clip_line(line, width) for line in fit_matrix(matrix, spec["matrix"]))
+        field = field_rows(scored, width, spec["field"], emphasis)
+        while len(field) < spec["field"]:
+            field.append(engine.plain(""))
+        lines.extend(field[: spec["field"]])
+        lines.extend(table_rows(scored, spot, width, spec["table"], scroll, sort, emphasis))
+    lines.append(footer_line(width, sort, emphasis, scroll))
+    while len(lines) < height:
+        lines.insert(-1, engine.plain(""))
+    return lines[:height]
+
+
+def run_once(root: Path, assembler, seed_files: int, rows: int, color: bool) -> int:
+    follower = engine.LogFollower(root)
+    found = engine.seed(root, assembler, follower, seed_files)
+    follower.close()
+    if not engine.discover_logs(root):
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    source = follower.path.name if follower.path else str(root)
+    height = max(36, 28 + rows)
+    screen = build_v2(
+        list(assembler.turns),
+        assembler.cur,
+        160,
+        height,
+        source,
+        False,
+        0,
+        status="SNAPSHOT",
+        active=assembler.active_sessions(),
+    )
+    print(engine.lines_to_ansi(screen, color))
+    print(f"\nparsed {found} completions from {source} (seed {seed_files} files)", file=sys.stderr)
+    return 0
+
+
+def plain_line(turn, ref, spot) -> str:
+    scores = score_turn(turn, ref, spot)
+    joint = joint_score(scores)
+    axis, score = bind_axis(scores)
+    joint_s = f"{joint:.0f}" if joint is not None else "—"
+    score_s = f"{score:.0f}" if score is not None else "—"
+    return (
+        f"{engine.clock(turn.ts)}  joint {joint_s}  bind {axis_code(axis)} {score_s}  "
+        f"decode {engine.fmt_num(turn.tok_s)}  "
+        f"accept {engine.fmt_pct(turn.accept_pct, 0)}  "
+        f"prompt {engine.fmt_tokens(turn.prompt)}  "
+        + signal_line(turn, spot)
+    )
+
+
+def run_plain(root: Path, assembler, seed_files: int) -> int:
+    follower = engine.LogFollower(root)
+    if not engine.discover_logs(root):
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    engine.seed(root, assembler, follower, seed_files)
+    print(f"# v2 following {follower.path}  ({len(assembler.turns)} loaded)", flush=True)
+    seen = assembler.emitted
+    try:
+        while True:
+            follower.poll(assembler)
+            fresh_n = assembler.emitted - seen
+            if fresh_n > 0:
+                fresh = list(assembler.turns)
+                spot = engine.analyze(fresh)
+                ref = make_reference(spot, fresh)
+                chunk = fresh[-fresh_n:] if fresh_n < len(fresh) else fresh
+                for turn in chunk:
+                    print(plain_line(turn, ref, spot), flush=True)
+                seen = assembler.emitted
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print()
+        return 0
+    finally:
+        follower.close()
+
+
+def run_curses(root: Path, assembler, seed_files: int) -> int:
+    follower = engine.LogFollower(root)
+    files = engine.discover_logs(root)
+    if not files:
+        print(f"no log files under {root}", file=sys.stderr)
+        return 1
+    print(f"reading last {min(seed_files, len(files))} log file(s)…", file=sys.stderr)
+    engine.seed(root, assembler, follower, seed_files)
+
+    def _main(stdscr) -> int:
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            bright = curses.COLORS >= 16
+            pairs = {
+                "text": 1,
+                "dim": 2,
+                "title": 3,
+                "green": 4,
+                "yellow": 5,
+                "red": 6,
+                "cyan": 7,
+            }
+            curses.init_pair(1, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(2, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(3, 15 if bright else curses.COLOR_WHITE, -1)
+            curses.init_pair(4, 10 if bright else curses.COLOR_GREEN, -1)
+            curses.init_pair(5, 11 if bright else curses.COLOR_YELLOW, -1)
+            curses.init_pair(6, 9 if bright else curses.COLOR_RED, -1)
+            curses.init_pair(7, 14 if bright else curses.COLOR_CYAN, -1)
+            bold = curses.A_BOLD
+            attrs = {
+                name: curses.color_pair(pairs[name]) | bold
+                for name in pairs
+            }
+        else:
+            attrs = {name: curses.A_BOLD for name in ("text", "dim", "title", "green", "yellow", "red", "cyan")}
+
+        paused = False
+        scroll = 0
+        sort_index = 0
+        emphasis = 0
+        help_on = False
+        last_draw = 0.0
+        while True:
+            if not paused:
+                follower.poll(assembler)
+            now = time.monotonic()
+            if now - last_draw > 0.15:
+                height, width = stdscr.getmaxyx()
+                source = follower.path.name if follower.path else str(root)
+                screen = build_v2(
+                    list(assembler.turns),
+                    assembler.cur,
+                    width,
+                    height,
+                    source,
+                    paused,
+                    scroll,
+                    active=assembler.active_sessions(),
+                    sort=SORTS[sort_index],
+                    emphasis=emphasis,
+                    help_on=help_on,
+                )
+                stdscr.erase()
+                limit = max(0, width - 1)
+                for y, line in enumerate(screen):
+                    if y >= height:
+                        break
+                    line = engine.clip_line(line, limit)
+                    col = 0
+                    for text, name in line:
+                        if col >= limit:
+                            break
+                        text = text[: limit - col]
+                        try:
+                            stdscr.addstr(y, col, text, attrs.get(name, 0))
+                        except curses.error:
+                            break
+                        col += len(text)
+                stdscr.refresh()
+                last_draw = now
+            try:
+                key = stdscr.getch()
+            except curses.error:
+                key = -1
+            if key in (ord("q"), ord("Q"), 27):
+                return 0
+            if key != -1:
+                last_draw = 0.0
+            if key in (ord("?"), ord("/")):
+                help_on = not help_on
+            elif help_on and key != -1:
+                help_on = False
+            elif key in (ord("p"), ord("P")):
+                paused = not paused
+            elif key in (ord("c"), ord("C")):
+                assembler.turns.clear()
+                scroll = 0
+            elif key in (ord("j"), curses.KEY_DOWN):
+                scroll = max(0, scroll - 1) if SORTS[sort_index] == "time" and not emphasis else scroll + 1
+            elif key in (ord("k"), curses.KEY_UP):
+                scroll = scroll + 1 if SORTS[sort_index] == "time" and not emphasis else max(0, scroll - 1)
+            elif key in (ord("g"), curses.KEY_HOME):
+                scroll = 10**9 if SORTS[sort_index] == "time" and not emphasis else 0
+            elif key in (ord("G"), curses.KEY_END):
+                scroll = 0 if SORTS[sort_index] == "time" and not emphasis else 10**9
+            elif key in (ord("s"), ord("S")):
+                emphasis = 0
+                sort_index = (sort_index + 1) % len(SORTS)
+                scroll = 0
+            elif key == ord("0"):
+                emphasis = 0
+                scroll = 0
+            elif ord("1") <= key <= ord("8"):
+                emphasis = key - ord("0")
+                scroll = 0
+            elif key == curses.KEY_RESIZE:
+                last_draw = 0.0
+            else:
+                time.sleep(0.05)
+        return 0
+
+    try:
+        return curses.wrapper(_main)
+    finally:
+        follower.close()
+
+
+def self_test() -> int:
+    assert abs((joint_score({"a": 100.0, "b": 50.0, "c": 25.0}) or 0) - 50.0) < 0.01
+    assert cap_fill_score(0.2) == 100.0
+    assert cap_fill_score(1.0) == 40.0
+    spec = allocate(160, 48)
+    assert spec["header"] + spec["cockpit"] + spec["matrix"] + spec["field"] + spec["table"] + spec["footer"] == 48, spec
+    spec_small = allocate(80, 16)
+    assert spec_small["table"] == 16 - 3, spec_small
+
+    def solo(prompt: int, tok_s: float, accept: int, tpc: float, suffix: int, ttft: float, end: int):
+        return engine.Turn(
+            prompt=prompt,
+            tok_s=tok_s,
+            accept_n=accept,
+            accept_d=100,
+            tok_cycle=tpc,
+            suffix=suffix,
+            ttft=ttft,
+            out_tokens=400,
+            elapsed=2.0,
+            end_epoch=end,
+            ctx_cap=131_072,
+            ts="2026-12-17 12:00:00",
+        )
+
+    turns = []
+    for index in range(4):
+        turns.append(solo(20_000, 130.0, 95, 4.5, 2000, 0.30, 1000 + index * 30))
+        turns.append(solo(50_000, 100.0, 88, 3.2, 2000, 0.40, 2000 + index * 30))
+        turns.append(solo(80_000, 90.0, 78, 2.4, 2000, 0.80, 3000 + index * 30))
+    for index in range(3):
+        turns.append(solo(160_000, 80.0, 74, 2.3, 400, 2.0, 4000 + index * 30))
+    for index in range(5):
+        turns.append(
+            engine.Turn(
+                prompt=50_000,
+                tok_s=60.0,
+                accept_n=70,
+                accept_d=100,
+                tok_cycle=2.1,
+                suffix=1500,
+                ttft=1.0,
+                out_tokens=400,
+                elapsed=2.0,
+                end_epoch=5000 + index * 30,
+                lightning=2,
+                pressure="hard",
+                throttled=True,
+                ctx_cap=131_072,
+                ts="2026-12-17 12:10:00",
+            )
+        )
+    turns.append(
+        engine.Turn(
+            prompt=50_000,
+            tok_s=30.0,
+            accept_n=60,
+            accept_d=100,
+            tok_cycle=1.8,
+            suffix=1500,
+            ttft=1.2,
+            out_tokens=400,
+            elapsed=2.0,
+            end_epoch=6000,
+            lightning=2,
+            pressure="hard",
+            throttled=True,
+            ctx_cap=131_072,
+            ts="2026-12-17 12:20:00",
+        )
+    )
+    turns.append(
+        engine.Turn(
+            prompt=120_000,
+            tok_s=120.0,
+            accept_n=90,
+            accept_d=100,
+            tok_cycle=4.0,
+            suffix=2000,
+            ttft=0.20,
+            out_tokens=400,
+            elapsed=2.0,
+            end_epoch=7000,
+            lightning=4,
+            ctx_cap=131_072,
+            ts="2026-12-17 12:30:00",
+        )
+    )
+    # Score the fast shared turn on its own so the slow latest turn can own the screen.
+    spot = engine.analyze(turns)
+    ref = make_reference(spot, turns)
+    fast = turns[-1]
+    fast_scores = score_turn(fast, ref, spot)
+    assert bind_axis(fast_scores)[0] == "isolation", (bind_axis(fast_scores), fast_scores)
+    slow = turns[-2]
+    slow_scores = score_turn(slow, ref, spot)
+    assert bind_axis(slow_scores)[0] == "calm", (bind_axis(slow_scores), slow_scores)
+    assert "cell" in peer_note(slow, turns, engine._outlier_ids(turns))
+    front = frontier(turns, engine._outlier_ids(turns))
+    assert front and front[0].tok_s == 130.0
+    assert all((turn.tok_s or 0) > 70 for turn in front)
+    reg_name, _text = regime(turns, spot)
+    assert reg_name == "PRESSURE", reg_name
+
+    # Screen uses the latest turn. Park the slow hard turn at the end.
+    screen_turns = turns[:-1]
+    # turns[-2] is slow, turns[-1] is fast. Move slow to the end.
+    screen_turns = [turn for turn in turns if turn is not slow] + [slow]
+    screen = build_v2(screen_turns, None, 160, 48, "fixture.log", False, 0, status="SNAPSHOT")
+    assert len(screen) == 48, len(screen)
+    shown = engine.lines_to_plain(screen)
+    assert "GROK V2" in shown
+    assert "WINDOW" in shown and "LATEST" in shown
+    assert "MEM" in shown
+    assert "SWEET SPOT" in shown
+    assert "FRONTIER" in shown
+    assert "cell" in shown
+    assert "q quit" in shown.splitlines()[-1]
+    narrow = build_v2(screen_turns, None, 90, 30, "fixture.log", False, 0, status="SNAPSHOT")
+    assert len(narrow) == 30, len(narrow)
+    empty = build_v2([], None, 100, 24, "empty", False, 0, status="SNAPSHOT")
+    assert len(empty) == 24
+    assert "waiting" in engine.lines_to_plain(empty)
+    print("v2 self-test ok")
+    print(plain_line(slow, ref, spot))
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="lmstudio-dash-v2",
+        description=(
+            "Fullscreen multi-vector cockpit for LM Studio MTP. "
+            "Scores decode, accept, tok/cycle, prefill, concurrency, context headroom, "
+            "memory calm, and time-to-first-token against the loaded window."
+        ),
+    )
+    parser.add_argument("--log-dir", type=Path, default=engine.LOG_DIR_DEFAULT)
+    parser.add_argument("--seed", type=int, default=12, help="recent log files to load before following")
+    parser.add_argument("--keep", type=int, default=300, help="turns retained in memory")
+    parser.add_argument("--once", action="store_true", help="print one fullscreen snapshot and exit")
+    parser.add_argument("--rows", type=int, default=18, help="extra table rows in --once output")
+    parser.add_argument("--plain", action="store_true", help="print one vector line per new completion")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--no-color", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.self_test:
+        return self_test()
+    root = args.log_dir.expanduser()
+    if not root.is_dir():
+        print(f"log directory does not exist: {root}", file=sys.stderr)
+        return 1
+    assembler = engine.Assembler(keep=max(10, args.keep))
+    if args.once:
+        color = sys.stdout.isatty() and not args.no_color
+        return run_once(root, assembler, max(1, args.seed), max(1, args.rows), color)
+    if args.plain or not sys.stdout.isatty():
+        if not sys.stdout.isatty() and not args.plain and not args.once:
+            print("# stdout is not a terminal; following in plain mode", flush=True)
+        return run_plain(root, assembler, max(1, args.seed))
+    return run_curses(root, assembler, max(1, args.seed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

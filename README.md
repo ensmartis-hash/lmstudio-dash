@@ -6,12 +6,48 @@ The script is one Python file and uses the standard library only. Python 3.9 or 
 
 ```bash
 ln -sf "$PWD/lmstudio-dash" ~/.local/bin/lmstudio-dash
+ln -sf "$PWD/lmstudio-dash-v2" ~/.local/bin/lmstudio-dash-v2
 lmstudio-dash
+lmstudio-dash-v2
 ```
 <img width="839" height="911" alt="lm-studio-mtp-sweet-spot-cli" src="https://github.com/user-attachments/assets/39c0dfcf-008d-4303-b54f-d99ba9932296" />
 
 
 Server logs stay on the machine. This repo is the dashboard only.
+
+## v2 cockpit
+
+`lmstudio-dash-v2` is the fullscreen view. It uses the same log engine, sweet-spot math, and hit matrix, and spends every remaining row on a multi-vector reading of the loaded window. Open it in a tall, wide terminal.
+
+Eight axes are scored from 0 to 100 against the best this window has actually measured. The short axis is the bind.
+
+| Axis | 100 means |
+| --- | --- |
+| DEC | Decode matches the solo peak |
+| ACC | MTP accept matches the solo peak |
+| TPC | Tok/cycle matches the solo peak |
+| PRE | New tokens per second of TTFT match healthy prefill under 100k. A suffix under 32 tokens stays unscored |
+| ISO | The turn kept the solo decode of its own context bucket. With no solo baseline, the score falls as the session count rises |
+| CAP | The prompt is under half the context cap and still under the decay knee |
+| MEM | The turn is free of prefill throttle and hard memory pressure |
+| TTF | Time to first token is under half a second |
+
+The header carries three readings at once: `WINDOW` is the lowest median axis across the load, `LATEST` is the bind on the newest turn, and the regime is one of `SWEET`, `PARALLEL`, `WINDOW`, `PREFILL`, `PRESSURE`, `THIN`, or `MIXED`.
+
+The left column is the latest turn as eight bars, with the window median beside each score. Under the bars: the measured solo decode in that same context bucket, the measured sweet bucket, and a cell line when this turn sits apart from peers that had the same session count and context size. The middle column is the sweet-spot table. The right column is the Pareto frontier (completions no other turn beat on both decode and accept), a concurrency ribbon, and the d1–d6 accept ledger.
+
+Under that, the hit matrix and a vector field of recent turns. The turn table fills the rest of the screen: decode, accept, tok/cycle, joint score (geometric mean, so one collapsed axis pulls it down), bind, prefill, cap fill, and zone.
+
+```bash
+lmstudio-dash-v2
+lmstudio-dash-v2 --once
+lmstudio-dash-v2 --once --no-color
+lmstudio-dash-v2 --plain
+lmstudio-dash-v2 --self-test
+lmstudio-dash-v2 --seed 24
+```
+
+Keys: `q` quit · `p` pause · `c` clear · `j` / `k` scroll · `g` / `G` top / end · `s` cycle sort · `1`–`8` emphasize an axis and bring its weakest turns to the top · `0` clear · `?` help.
 
 ## What the screen shows
 
